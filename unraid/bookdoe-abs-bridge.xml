@@ -1,0 +1,22 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>bookdoe-abs-bridge</Name>
+  <Repository>bookdoe-abs-bridge:local</Repository>
+  <Network>bridge</Network>
+  <Privileged>false</Privileged>
+  <Support>https://git.adaslaw.com/ada</Support>
+  <Project>https://git.adaslaw.com/ada</Project>
+  <Overview>Lets Music Assistant's stock Audiobookshelf provider play bookdoe audiobooks and podcasts. LAN only: plain HTTP, never expose this port to the internet. Build the image on the workbench (never on the NAS) from bridge/audiobookshelf. Keep the bookdoe device tokens and bridge passwords in files under the secrets path and point the _FILE variables at them. See docs/MUSIC_ASSISTANT.md.</Overview>
+  <Category>MediaServer:Books</Category>
+  <WebUI/>
+  <TemplateURL/>
+  <Icon/>
+  <ExtraParams>--restart=unless-stopped --user 1000:1000</ExtraParams>
+  <Config Name="Port" Target="13378" Default="13378" Mode="tcp" Description="Audiobookshelf API port for Music Assistant (LAN only)" Type="Port" Display="always" Required="true" Mask="false">13378</Config>
+  <Config Name="Data" Target="/data" Default="/mnt/user/appdata/bookdoe-abs-bridge" Mode="rw" Description="Signing key, sessions, measured durations (keep it: tokens depend on it; owner uid 1000)" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/bookdoe-abs-bridge</Config>
+  <Config Name="Secrets" Target="/run/secrets" Default="/mnt/user/appdata/bookdoe-abs-bridge-secrets" Mode="ro" Description="One file per secret (alice_bookdoe_token, alice_password, ...)" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/bookdoe-abs-bridge-secrets</Config>
+  <Config Name="bookdoe URL" Target="BRIDGE_BOOKDOE_URL" Default="" Mode="" Description="bookdoe base URL, e.g. http://bookdoe.lan:8795" Type="Variable" Display="always" Required="true" Mask="false"/>
+  <Config Name="Users" Target="BRIDGE_USERS" Default="alice" Mode="" Description="Comma list of bridge users" Type="Variable" Display="always" Required="true" Mask="false">alice</Config>
+  <Config Name="Alice bookdoe token file" Target="BRIDGE_USER_ALICE_BOOKDOE_TOKEN_FILE" Default="/run/secrets/alice_bookdoe_token" Mode="" Description="File holding Alice's bookdoe device token" Type="Variable" Display="always" Required="true" Mask="false">/run/secrets/alice_bookdoe_token</Config>
+  <Config Name="Alice password file" Target="BRIDGE_USER_ALICE_PASSWORD_FILE" Default="/run/secrets/alice_password" Mode="" Description="File holding the password typed into Music Assistant" Type="Variable" Display="always" Required="true" Mask="false">/run/secrets/alice_password</Config>
+</Container>

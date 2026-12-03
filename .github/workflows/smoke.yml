@@ -1,0 +1,14 @@
+# Compose smoke test. Runs on a clean checkout, and the release job runs it on the
+# public snapshot (scripts/smoke-compose.sh from the snapshot tree), not the private one.
+name: smoke
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  compose:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bring up bookdoe + openreads (Open Library mocked)
+        run: scripts/smoke-compose.sh

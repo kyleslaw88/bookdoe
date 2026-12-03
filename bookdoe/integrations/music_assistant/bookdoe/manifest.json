@@ -1,0 +1,11 @@
+{
+  "type": "music",
+  "domain": "bookdoe",
+  "stage": "experimental",
+  "name": "bookdoe",
+  "description": "Play audiobooks and podcasts from your bookdoe server, with resume position and progress synced back. Tested with Music Assistant 2.10.13 to 2.10.x.",
+  "codeowners": ["@ada"],
+  "requirements": [],
+  "documentation": "https://github.com/bookdoe/bookdoe/blob/main/docs/MUSIC_ASSISTANT.md",
+  "multi_instance": true
+}

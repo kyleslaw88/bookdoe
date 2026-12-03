@@ -1,0 +1,13 @@
+# Overlay for scripts/smoke-compose.sh: replaces Open Library with a local mock. Not for production.
+services:
+  openlibrary-mock:
+    image: python:3.12-slim
+    command: ["python", "/mock.py"]
+    volumes:
+      - ./scripts/smoke_mock_openlibrary.py:/mock.py:ro
+    networks: [books]
+  openreads:
+    environment:
+      OPENLIBRARY_BASE: http://openlibrary-mock:8000
+    depends_on:
+      - openlibrary-mock

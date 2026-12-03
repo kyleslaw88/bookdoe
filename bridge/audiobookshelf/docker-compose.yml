@@ -1,0 +1,27 @@
+# bookdoe Audiobookshelf bridge. Copy to the NAS next to your other compose files; keep the secrets in files.
+#   mkdir -p secrets && chmod 700 secrets
+#   one file per secret: secrets/alice_bookdoe_token, secrets/alice_password (what you type into Music Assistant) ...
+#   cp bridge.env.example bridge.env   and list your users there
+# LAN only: plain HTTP, never forward this port or put it behind a public reverse proxy.
+name: bookdoe-abs-bridge
+
+services:
+  abs-bridge:
+    build: .
+    image: ${BRIDGE_IMAGE:-bookdoe-abs-bridge:local}
+    container_name: bookdoe-abs-bridge
+    restart: unless-stopped
+    user: "1000:1000"
+    ports:
+      - "${BRIDGE_PORT:-13378}:13378"   # bind to the LAN address only: "<lan-address>:13378:13378"
+    # Who the bridge serves is decided on the host, not in this file: bridge.env (copy bridge.env.example) lists the
+    # bridge users and where each one's two secret files are. Adding a person = two files in ./secrets, two lines in
+    # bridge.env, `docker compose up -d`.
+    env_file:
+      - ${BRIDGE_ENV_FILE:-./bridge.env}
+    environment:
+      BRIDGE_BOOKDOE_URL: ${BRIDGE_BOOKDOE_URL:?the bookdoe base URL, e.g. http://bookdoe:8787}
+    volumes:
+      - ${BRIDGE_DATA_DIR:-./data}:/data
+      # One file per secret, readable by uid 1000 (the directory too: chmod 750 + chgrp 1000, or chown 1000).
+      - ${BRIDGE_SECRETS_DIR:-./secrets}:/run/secrets:ro

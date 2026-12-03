@@ -1,0 +1,22 @@
+# Test environment for the Music Assistant 2.10.13 contract tests (Python 3.14, like MA itself).
+# The 2.10.13 sources are added to PYTHONPATH by tests/test_music_assistant_contract.py; these are
+# the packages their provider/setup-flow modules import, pinned to the versions MA 2.10.13 pins
+# where it pins them.
+aiofiles==24.1.0
+aiohttp==3.14.4
+aiosqlite==0.22.1
+awesomeversion==25.8.0
+colorlog==6.12.0
+cryptography==50.0.0
+hass-client==1.4.1
+ifaddr==0.2.0
+markdownify==1.2.3
+mashumaro==3.20
+music-assistant-frontend==2.17.362
+music-assistant-models==1.1.205
+orjson==3.11.6
+pyjwt[crypto]>=2.10.1
+zeroconf==0.149.16
+pytest==9.2.0
+pytest-asyncio==1.5.0
+idna==3.15

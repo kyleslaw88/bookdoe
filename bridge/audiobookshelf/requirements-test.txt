@@ -1,0 +1,6 @@
+-r requirements.txt
+pytest
+pytest-asyncio
+pytest-timeout
+# The real client, at the version(s) Music Assistant pins, is installed on top by the test runner:
+#   aioaudiobookshelf==<pin>   (tests/ma_pins.json lists them)
