@@ -275,6 +275,7 @@ def test_cookie_lane_is_player_only_and_applies_kid_visibility(world):
     (_, _), jane, _ = _trust("jane")
     me = jane.get("/api/player/v1/me").json()
     assert me["device"]["via"] == "cookie" and me["management"] is False and me["csrf"]
+    assert me["management_available"] is False
     titles = {w["title"] for w in jane.get("/api/player/v1/library").json()["items"]}
     assert titles == {"Kids Book", "Adult Book"}
     assert jane.get(f"/api/v1/library/{adult_work}").status_code == 200
@@ -296,6 +297,8 @@ def test_an_administrators_trusted_browser_never_reaches_management(world):
     assert ada.get("/api/player/v1/library").status_code == 200
     me = ada.get("/api/v1/auth/me").json()
     assert me["user"]["management"] is False and me["user"]["auth_method"] == "device"
+    assert me["user"]["management_available"] is True   # link stays visible; /manage prompts for sign-in
+    assert ada.get("/api/player/v1/me").json()["management_available"] is True
     for method, path in [("GET", "/api/v1/users"), ("GET", "/api/v1/roots"), ("GET", "/api/v1/dashboard"), ("GET", "/api/v1/settings/signin"),
                          ("PUT", "/api/v1/settings/signin"), ("GET", "/api/v1/jobs"), ("POST", "/api/v1/auth/api-keys"), ("GET", "/api/v1/devices"),
                          ("DELETE", "/api/v1/devices/x"), ("PATCH", "/api/v1/users/x"), ("GET", "/api/v1/system/health"), ("POST", "/api/v1/library"),

@@ -5,6 +5,7 @@
                      [--secrets-backend env|infisical] [--non-interactive]
     bookdoe ensure-secret          # generate BOOKDOE_SECRET_KEY into the env file
     bookdoe secrets-check          # connectivity of the configured secrets backend
+    bookdoe oidc-linkable USER [--clear]   # allow one OIDC adoption of a local account
     bookdoe status                 # setup state, counts, env file
 
 Run inside the container (`docker compose exec bookdoe bookdoe setup`) or from
@@ -72,6 +73,18 @@ def cmd_merge_authors(args) -> int:
         print(f"merged {sum(len(g['merge']) for g in groups)} author records")
     else:
         print("dry run; pass --apply to merge")
+    return 0
+
+
+def cmd_oidc_linkable(args) -> int:
+    from . import auth
+    db.init_db()
+    row = db.one("SELECT id FROM users WHERE username=?", (args.username,))
+    if not row:
+        print(f"oidc-linkable: no local account named {args.username!r}", file=sys.stderr)
+        return 1
+    auth.set_oidc_linkable(row["id"], not args.clear, actor="cli")
+    print(f"{args.username}: " + ("no longer linkable" if args.clear else "the next OIDC sign-in with this username adopts the account (once)"))
     return 0
 
 
@@ -168,6 +181,10 @@ def build_parser() -> argparse.ArgumentParser:
     ma = sub.add_parser("merge-authors", help="unify authors stored under variant names (dry run unless --apply)")
     ma.add_argument("--apply", action="store_true")
     ma.set_defaults(func=cmd_merge_authors)
+    ol = sub.add_parser("oidc-linkable", help="mark a local account so the next OIDC sign-in with its username adopts it (one time)")
+    ol.add_argument("username")
+    ol.add_argument("--clear", action="store_true", help="remove the mark")
+    ol.set_defaults(func=cmd_oidc_linkable)
     st = sub.add_parser("status", help="setup state")
     st.set_defaults(func=cmd_status)
     return p

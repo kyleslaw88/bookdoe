@@ -1767,6 +1767,40 @@ def _validate_series_aliases(conn: sqlite3.Connection) -> None:
         _fail("series_aliases missing")
 
 
+# ---- Step 53: one-time OIDC linkable flag (issue #936) -------------------------------------------------------------------
+# An OIDC sign-in may adopt an existing unlinked account by username only when the name is a bootstrap admin or an
+# administrator set this flag; it is cleared on the first link.
+@register(53)
+def _migrate_users_oidc_linkable(conn: sqlite3.Connection) -> dict[str, int]:
+    if "oidc_linkable" in _columns(conn, "users"):
+        return {"columns_added": 0, "already_applied": 1}
+    conn.execute("ALTER TABLE users ADD COLUMN oidc_linkable INTEGER NOT NULL DEFAULT 0")
+    return {"columns_added": 1, "already_applied": 0}
+
+
+@register_validation(53)
+def _validate_users_oidc_linkable(conn: sqlite3.Connection) -> None:
+    if "oidc_linkable" not in _columns(conn, "users"):
+        _fail("users.oidc_linkable missing")
+
+
+# ---- Step 54: per-work legacy-client derived-copy flag (issue #958) ------------------------------------------------------
+# Reversible stopgap: when set, a player client that declares no formats is offered the converted copy of the work
+# instead of its original(s). Default off.
+@register(54)
+def _migrate_works_offer_derived_legacy(conn: sqlite3.Connection) -> dict[str, int]:
+    if "offer_derived_to_legacy_clients" in _columns(conn, "works"):
+        return {"columns_added": 0, "already_applied": 1}
+    conn.execute("ALTER TABLE works ADD COLUMN offer_derived_to_legacy_clients INTEGER NOT NULL DEFAULT 0")
+    return {"columns_added": 1, "already_applied": 0}
+
+
+@register_validation(54)
+def _validate_works_offer_derived_legacy(conn: sqlite3.Connection) -> None:
+    if "offer_derived_to_legacy_clients" not in _columns(conn, "works"):
+        _fail("works.offer_derived_to_legacy_clients missing")
+
+
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------

@@ -263,12 +263,21 @@ public final class BookdoeProvider: BaseProvider, MediaProvider {
             let man = try await get("/audio/\(id)/\(assetID)")
             var tracks: [Track] = []
             var offset = 0.0
-            for (i, f) in JSON.array(man, "files").enumerated() {
-                let d = JSON.double(f, "duration_seconds")
+            let files = JSON.array(man, "files")
+            // A file without a duration must not collapse the offsets of the files after it: estimate its length from
+            // its size at the bytes per second of the files that do have one.
+            let known = files.compactMap { f -> (Double, Double)? in
+                guard let d = JSON.double(f, "duration_seconds"), d > 0, let b = JSON.int(f, "size_bytes"), b > 0 else { return nil }
+                return (Double(b), d)
+            }
+            let bytesPerSecond = known.isEmpty ? nil : known.reduce(0) { $0 + $1.0 } / known.reduce(0) { $0 + $1.1 }
+            for (i, f) in files.enumerated() {
+                let d = JSON.double(f, "duration_seconds").flatMap { $0 > 0 ? $0 : nil }
+                let span = d ?? bytesPerSecond.flatMap { r in JSON.int(f, "size_bytes").map { Double($0) / r } } ?? 0
                 guard let rel = JSON.string(f, "url"), let u = server.baseURL.resolving(rel) else { continue }
                 tracks.append(Track(id: JSON.string(f, "id") ?? String(i), index: i, title: JSON.string(f, "title") ?? "Part \(i + 1)", url: u,
                                     durationSeconds: d, startOffset: offset, sizeBytes: JSON.int(f, "size_bytes").map(Int64.init)))
-                offset += d ?? 0
+                offset += span
             }
             let chapters = JSON.array(man, "chapters").map { Chapter(title: JSON.string($0, "title") ?? "", start: JSON.double($0, "start") ?? 0, end: JSON.double($0, "end")) }
             m.durationSeconds = JSON.double(man, "duration_seconds") ?? (offset > 0 ? offset : nil)
@@ -301,9 +310,24 @@ public final class BookdoeProvider: BaseProvider, MediaProvider {
     private func position(from p: [String: Any], detail: MediaDetail) -> PlaybackPosition {
         let fileID = JSON.string(p, "file_id")
         let inTrack = JSON.double(p, "position") ?? 0
-        let track = detail.tracks.first { $0.id == fileID } ?? detail.tracks.first
-        return PlaybackPosition(trackID: fileID, trackIndex: track?.index ?? 0, positionInTrack: inTrack,
-                                absolutePosition: (track?.startOffset ?? 0) + inTrack, percent: JSON.double(p, "percent"),
+        let percent = JSON.double(p, "percent")
+        var trackID = fileID, trackIndex = 0, positionInTrack = inTrack, absolute = inTrack
+        if let track = detail.tracks.first(where: { $0.id == fileID }) {
+            trackIndex = track.index
+            absolute = track.startOffset + inTrack
+        } else if let percent, detail.totalDuration > 0 {
+            // The saved file is not in this book (re-ripped or renamed): the percent still says where the listener was.
+            absolute = min(1, max(0, percent)) * detail.totalDuration
+            let loc = detail.locate(absolute: absolute)
+            trackIndex = loc.index
+            positionInTrack = loc.offset
+            trackID = detail.tracks.first { $0.index == loc.index }?.id
+        } else if let first = detail.tracks.first {
+            trackIndex = first.index
+            absolute = first.startOffset + inTrack
+        }
+        return PlaybackPosition(trackID: trackID, trackIndex: trackIndex, positionInTrack: positionInTrack,
+                                absolutePosition: absolute, percent: percent,
                                 updatedAt: JSON.date(seconds: JSON.double(p, "updated_at")), location: JSON.string(p, "location"))
     }
 
@@ -319,6 +343,7 @@ public final class BookdoeProvider: BaseProvider, MediaProvider {
         if let d = update.duration { item["duration"] = d }
         if let p = update.percent { item["percent"] = min(1, max(0, p)) }
         if let l = update.location { item["location"] = l }
+        if update.seek { item["seek"] = true }
         let obj = try await send(try authed(try HTTPRequest.json(.put, url(api + "/progress"), body: ["items": [item]]))).jsonObject()
         guard let first = JSON.array(obj, "items").first else { throw APIError.decoding("progress answer") }
         if let err = JSON.string(first, "error") {

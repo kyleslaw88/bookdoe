@@ -156,6 +156,19 @@ def search_local(query: str, *, limit: int = 50, offset: int = 0) -> dict[str, A
     for r in db.all("SELECT id FROM works WHERE title LIKE ?", (like,)):
         note(r["id"], RANK_TITLE_PARTIAL)
 
+    # "Last Ride Craig Alanson" / "Craig Alanson Last Ride": every word must hit the
+    # title or an author name, in any order. Ranked with partial title matches.
+    words = q.split()
+    if len(words) > 1:
+        clause = """(w.title LIKE ? OR EXISTS (
+            SELECT 1 FROM work_contributors wc JOIN contributors c ON c.id=wc.contributor_id
+            WHERE wc.work_id=w.id AND wc.role='author' AND c.name LIKE ?))"""
+        params: list[str] = []
+        for word in words:
+            params += [f"%{word}%", f"%{word}%"]
+        for r in db.all("SELECT w.id FROM works w WHERE " + " AND ".join([clause] * len(words)), tuple(params)):
+            note(r["id"], RANK_TITLE_PARTIAL)
+
     for r in db.all(
         """SELECT DISTINCT wc.work_id FROM work_contributors wc
            JOIN contributors c ON c.id=wc.contributor_id

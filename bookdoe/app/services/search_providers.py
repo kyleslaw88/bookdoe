@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import time
 from abc import ABC, abstractmethod
@@ -107,39 +108,57 @@ class OpenLibraryProvider(SearchProvider):
 
 
 class HardcoverProvider(SearchProvider):
+    """Hardcover's GraphQL API (the REST path on hardcover.app is Cloudflare-blocked).
+
+    Needs an API token (BOOKDOE_HARDCOVER_API_KEY); without one the provider is off.
+    """
+
     name = "hardcover"
-    BASE = "https://hardcover.app"
+    URL = "https://api.hardcover.app/v1/graphql"
+    QUERY = (
+        "query($q: String!, $n: Int!) "
+        '{ search(query: $q, query_type: "Book", per_page: $n) { results } }'
+    )
+
+    def _api_key(self) -> str:
+        return (settings.hardcover_api_key or "").strip()
 
     def enabled(self) -> bool:
-        log.warning("federated search: hardcover provider disabled -- hardcover.app blocks requests with 403 (Cloudflare)")
-        return False
+        return bool(self._api_key())
 
     def search(self, query: str, limit: int) -> list[dict[str, Any]]:
-        with httpx.Client(base_url=self.BASE, headers={"User-Agent": UA}, timeout=DEFAULT_TIMEOUT) as c:
-            r = c.get("/api/v1/search", params={"q": query, "limit": limit})
+        key = self._api_key()
+        auth = key if key.lower().startswith("bearer ") else f"Bearer {key}"
+        headers = {"User-Agent": UA, "Authorization": auth}
+        with httpx.Client(headers=headers, timeout=DEFAULT_TIMEOUT) as c:
+            r = c.post(self.URL, json={"query": self.QUERY, "variables": {"q": query, "n": min(limit, 25)}})
             r.raise_for_status()
-            data = r.json()
-        items = data.get("results") or data.get("data") or []
-        return [self._map(item) for item in items]
+            body = r.json()
+        if body.get("errors"):
+            raise RuntimeError(f"hardcover graphql error: {str(body['errors'])[:200]}")
+        results = ((body.get("data") or {}).get("search") or {}).get("results") or {}
+        if isinstance(results, str):
+            results = json.loads(results)
+        hits = results.get("hits") or []
+        return [self._map(h["document"]) for h in hits if isinstance(h, dict) and isinstance(h.get("document"), dict)]
 
-    def _map(self, item: dict[str, Any]) -> dict[str, Any]:
-        identifiers = []
-        if item.get("isbn"):
-            identifiers.append({"namespace": "isbn", "value": item["isbn"]})
-        if item.get("id"):
-            identifiers.append({"namespace": "hardcover", "value": str(item["id"])})
-        authors = item.get("authors") or item.get("contributions") or []
-        if authors and isinstance(authors[0], dict):
-            authors = [a.get("name") for a in authors if a.get("name")]
+    def _map(self, doc: dict[str, Any]) -> dict[str, Any]:
+        identifiers = [{"namespace": "isbn", "value": v} for v in (doc.get("isbns") or [])[:5] if v]
+        if doc.get("id"):
+            identifiers.append({"namespace": "hardcover", "value": str(doc["id"])})
+        image = doc.get("image")
+        cover_url = image.get("url") if isinstance(image, dict) else image
+        series = doc.get("series_names") or []
+        year = doc.get("release_year")
         return _result(
             self.name,
-            title=item.get("title"),
-            subtitle=item.get("subtitle"),
-            authors=list(authors),
-            series=[item["series"]] if item.get("series") else [],
+            title=doc.get("title"),
+            subtitle=doc.get("subtitle"),
+            authors=list(doc.get("author_names") or []),
+            series=list(series) if isinstance(series, list) else [],
             identifiers=identifiers,
-            publication_date=item.get("release_date") or item.get("publication_date"),
-            cover_url=item.get("cover_url") or item.get("image_url"),
+            publication_date=str(year) if year else doc.get("release_date"),
+            cover_url=cover_url,
             match_score=0.5,
         )
 
@@ -260,6 +279,7 @@ class LocalMetadataProvider(SearchProvider):
             series=list(r.get("series") or []),
             identifiers=list(r.get("identifiers") or []),
             match_score=1.0,
+            local_work_id=r.get("id") if r.get("type") == "work" else None,
         )
 
 
@@ -271,7 +291,7 @@ _PROVIDERS: dict[str, SearchProvider] = {
     "local": LocalMetadataProvider(),
 }
 
-DEFAULT_PROVIDERS = ["local", "openlibrary", "googlebooks"]
+DEFAULT_PROVIDERS = ["local", "openlibrary", "googlebooks", "hardcover"]
 
 
 def get_provider(name: str) -> SearchProvider:
