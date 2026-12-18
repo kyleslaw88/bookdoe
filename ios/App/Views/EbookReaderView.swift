@@ -12,7 +12,6 @@ struct ReaderFile: Identifiable, Equatable {
     var itemID: String
     var assetID: String
     var start: String?      // EPUB CFI or PDF page, as the server stores it
-    var startPercent: Double?   // whisper sync wrote a share of the book and no location: the renderer places it
 }
 
 /// A passage the person has selected in markup mode.
@@ -572,7 +571,7 @@ final class ReaderViewController: UIViewController, WKScriptMessageHandler, UIGe
         case "log": break
         case "loaded":
             var opts: [String: Any] = ["prefs": prefs()]
-            if let s = file.start { opts["start"] = s } else if let p = file.startPercent, p > 0 { opts["startPercent"] = p }
+            if let s = file.start { opts["start"] = s }
             controller.run("alx.open(\(ReaderController.json(opts)))")
         case "ready":
             controller.ready = true
@@ -634,7 +633,7 @@ struct PDFReaderView: UIViewRepresentable {
         v.document = PDFDocument(url: file.url)
         controller.pdfView = v
         if let doc = v.document {
-            if let n = file.start.flatMap({ Int($0) }) ?? file.startPercent.flatMap({ SyncedPlace.pdfPage(percent: $0, pageCount: doc.pageCount) }), n >= 1, let page = doc.page(at: min(n, doc.pageCount) - 1) { v.go(to: page) }
+            if let n = file.start.flatMap({ Int($0) }), n >= 1, let page = doc.page(at: min(n, doc.pageCount) - 1) { v.go(to: page) }
             controller.ready = true
         } else {
             controller.error = "Could not open this PDF."

@@ -49,15 +49,6 @@ function readerPercent(book, cfi) {
     return typeof p === 'number' && isFinite(p) ? p : null;
   } catch { return null; }
 }
-// A position written by whisper sync carries a percent and no location: the renderer places it itself.
-export function needsPlacing(progress) {
-  return !!progress && !progress.location && Number(progress.percent) > 0;
-}
-export function pdfPageForPercent(percent, pages) {
-  const n = Number(pages), p = Number(percent);
-  if (!(n >= 1) || !(p >= 0)) return null;
-  return Math.max(1, Math.min(n, Math.round(p * n) || 1));
-}
 function safeRelocated(fn) {
   return loc => { if (!loc?.start?.cfi) return; try { fn(loc); } catch (e) { console.warn('relocated handler failed', e); } };
 }
@@ -224,7 +215,6 @@ export function progressSaver(api, workId, assetId, opts = {}) {
     // `delay` is how long to coalesce; the limits above always win over it.
     queue(body, delay = 1500) {
       const stamped = { ...body, device_id: deviceId(), client_updated_at: now() / 1000 };
-      if (latest && latest.seek && !stamped.seek) stamped.seek = true;   // a coalesced save keeps the listener's explicit jump
       if (state === 'ok' && !latest && JSON.stringify({ ...stamped, client_updated_at: 0 }) === lastKey) return;
       latest = stamped;
       if (state !== 'ok') queuePending(assetId, { asset_id: assetId, ...stamped });
@@ -432,10 +422,7 @@ async function openEpub(m, { api, host, toast, onBack }) {
     await rendition.display(m.progress?.location || undefined);
     // Locations give a stable percentage; generating them is the slow part, so the
     // page is readable first and the percentage appears when it is ready.
-    book.ready.then(() => book.locations.generate(1200)).then(() => {
-      // Whisper sync left a percent without a location: turn it into a CFI now that locations exist.
-      if (needsPlacing(m.progress)) { const cfi = book.locations.cfiFromPercentage(Math.min(1, Number(m.progress.percent))); if (cfi) return rendition.display(cfi); }
-    }).then(() => { const loc = rendition.currentLocation(); if (loc?.start) paintPos(loc); }).catch(() => {});
+    book.ready.then(() => book.locations.generate(1200)).then(() => { const loc = rendition.currentLocation(); if (loc?.start) paintPos(loc); }).catch(() => {});
     const paintPos = loc => { const pct = readerPercent(book, loc.start.cfi); const posEl = $('#rd-pos', root); if (posEl) posEl.textContent = pct != null ? `${Math.round(pct * 100)}%` : ''; return pct; };
     rendition.on('relocated', safeRelocated(loc => { lastCfi = loc.start.cfi; const pct = paintPos(loc); saver.queue({ location: loc.start.cfi, percent: pct == null ? undefined : Math.round(pct * 1000) / 1000 }); }));
     const next = () => { Promise.resolve(rendition.next()).catch(() => {}); }, prev = () => { Promise.resolve(rendition.prev()).catch(() => {}); };
@@ -457,7 +444,7 @@ async function openEpub(m, { api, host, toast, onBack }) {
 /* ---------- PDF ---------- */
 function openPdf(m, { api, host, toast, onBack }) {
   const file = m.files[0]; const saver = progressSaver(api, m.work_id, m.asset_id);
-  const page = needsPlacing(m.progress) ? (pdfPageForPercent(m.progress.percent, m.pages) || 1) : Math.max(1, parseInt(m.progress?.location || '1', 10) || 1);
+  const page = Math.max(1, parseInt(m.progress?.location || '1', 10) || 1);
   const root = document.createElement('div'); root.className = 'pl-reader';
   // The browser's viewer does not report its page back, so the position is the page
   // the reader types in - a bookmark, kept per account like everything else here.
@@ -717,7 +704,7 @@ async function openAudio(m, { api, host, toast, onBack, chrome, mini, background
     on('playing', () => { player.audioFailed = false; player.mediaFailures = 0; if (player.notice === 'trouble') setNotice(null); });
     on('pause', () => { if (player.ignorePause) player.ignorePause = false; else if (a.readyState >= 1 && !a.error) player.wantPlay = false; /* a pause the element does to itself (reset, failed stream) is not the listener stopping */ player.saver.queue(snapshot(), 0); if ('mediaSession' in navigator) try { navigator.mediaSession.playbackState = 'paused'; } catch {} });
     on('play', () => { player.wantPlay = true; if ('mediaSession' in navigator) try { navigator.mediaSession.playbackState = 'playing'; } catch {} updateSession(); });
-    on('seeked', () => { trackPlace(); player.saver.queue({ ...snapshot(), seek: true }, 800); });   // an explicit jump: the server's regression guard must not undo it (#948)
+    on('seeked', () => { trackPlace(); player.saver.queue(snapshot(), 800); });
     on('ratechange', () => localStorage.setItem('bookdoe-speed', String(a.playbackRate)));
     on('ended', () => { if (m.podcast) { podcastEnded(m, a, api, toast); return; } if (player.idx + 1 < player.tracks.length) { loadTrack(player.idx + 1, 0, true); player.saver.queue({ file_id: player.tracks[player.idx].id, position: 0, percent: total() ? Math.round(before(player.idx) / total() * 1000) / 1000 : undefined }, 0); } else { player.saver.queue({ file_id: player.tracks[player.idx].id, position: Math.round(a.duration || 0), percent: 1 }, 0); toast('Finished'); } });
     window.addEventListener('pagehide', () => player.saver?.flush(), { once: true });

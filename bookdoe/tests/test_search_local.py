@@ -151,33 +151,3 @@ def test_search_endpoint_requires_query_param():
     with TestClient(app) as c:
         r = c.get("/api/v1/search")
         assert r.status_code == 422
-
-
-def test_title_and_author_words_match_in_either_order():
-    wid = _make_work("Last Ride", author="Craig Alanson")
-    helpers.own(wid)
-    other = _make_work("Last Ride", author="Someone Else")
-    for q in ("Last Ride Craig Alanson", "Craig Alanson Last Ride", "alanson last ride"):
-        ids = [r["id"] for r in search.search_local(q)["results"] if r["type"] == "work"]
-        assert wid in ids, q
-        assert other not in ids, q
-
-
-def test_discover_finds_title_plus_author_in_any_order_when_provider_has_nothing(monkeypatch):
-    from app.services import metadata
-    _make_work("Last Ride", "Craig Alanson")
-    monkeypatch.setattr(metadata, "search", lambda q, limit=20, offset=0: [])
-    for q in ("Last Ride Craig Alanson", "Craig Alanson Last Ride"):
-        with TestClient(app) as c:
-            items = c.get("/api/v1/discover", params={"q": q}).json()["items"]
-        assert [(i["title"], [c["name"] for c in i["contributors"]]) for i in items] == [("Last Ride", ["Craig Alanson"])]
-        assert items[0]["library_work_id"]
-
-
-def test_discover_keeps_provider_items_that_already_cover_the_query(monkeypatch):
-    from app.services import metadata
-    _make_work("Last Ride", "Craig Alanson")
-    hit = {"id": "m1", "title": "Last Ride", "contributors": [{"name": "Craig Alanson", "role": "author"}]}
-    monkeypatch.setattr(metadata, "search", lambda q, limit=20, offset=0: [hit])
-    with TestClient(app) as c:
-        assert c.get("/api/v1/discover", params={"q": "Last Ride Craig Alanson"}).json()["items"] == [hit]

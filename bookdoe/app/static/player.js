@@ -470,7 +470,7 @@ async function renderBook(id) {
   };
   const series = (w.series || []).map(s => `<a class="pl-series-link" href="#series/${e(s.id)}">Series: ${e(s.name)}${s.position ? ' #' + e(s.position) : ''} ›</a>`).join(' · ');
   const authors = (w.authors || []).map(a => `<a href="#authors/${e(a.id)}">${e(a.name)}</a>`).join(', ');
-  view.innerHTML = `<div class="pl-row" style="margin-bottom:14px;justify-content:space-between"><button class="pl-button ghost small" data-go="library">‹ Library</button>${state.me && state.me.management_available ? `<a class="pl-button quiet small pl-manage-link" href="/manage#library/${e(w.id)}" title="Edit tags and metadata in Management">Manage</a>` : ''}<button class="pl-button ghost small" id="fav" aria-pressed="${isFav}" aria-label="Favorite">${isFav ? '♥ Favorite' : '♡ Favorite'}</button></div>
+  view.innerHTML = `<div class="pl-row" style="margin-bottom:14px;justify-content:space-between"><button class="pl-button ghost small" data-go="library">‹ Library</button>${state.me && state.me.management ? `<a class="pl-button quiet small pl-manage-link" href="/manage#library/${e(w.id)}" title="Edit tags and metadata in Management">Manage</a>` : ''}<button class="pl-button ghost small" id="fav" aria-pressed="${isFav}" aria-label="Favorite">${isFav ? '♥ Favorite' : '♡ Favorite'}</button></div>
     <div class="pl-detail">${coverHtml(w)}<div>${series ? `<div class="pl-muted pl-small">${series}</div>` : ''}<h1>${e(w.title)}</h1><div class="pl-by">${authors || 'Unknown author'}${(w.narrators || []).length ? ` · read by ${e(w.narrators.map(n => n.name).join(', '))}` : ''}</div>
       <div class="pl-formats" id="pl-formats">${owned.map(a => `<div class="pl-asset-line" data-kind="${e(a.kind)}"><span class="pl-muted pl-small">${a.kind === 'ebook' ? 'Ebook' : 'Audiobook'}</span> ${formatChips(a)} <span class="pl-muted pl-small">${e(assetSummaryLine(a))}</span></div>`).join('')}</div>
       <div class="pl-actions">${owned.map(action).join('')}${owned.length ? '' : '<span class="pl-muted">No file available yet.</span>'}<span id="kindle-slot"></span></div>
@@ -1037,7 +1037,7 @@ async function devicesSection() {
 async function renderSettings() {
   const me = state.me; const theme = document.documentElement.dataset.theme;
   $('#pl-view').innerHTML = `<h1 class="pl-h1">Settings</h1><div class="pl-settings">
-    <div class="pl-card"><div class="pl-setting"><div><strong>${e(me.display_name || me.username)}</strong><span>${e(me.email || '')}${me.email ? ' · ' : ''}${e(me.account_type)} account</span></div>${me.management_available ? '<a class="pl-button quiet small" href="/manage">Management</a>' : ''}</div>
+    <div class="pl-card"><div class="pl-setting"><div><strong>${e(me.display_name || me.username)}</strong><span>${e(me.email || '')}${me.email ? ' · ' : ''}${e(me.account_type)} account</span></div>${me.management ? '<a class="pl-button quiet small" href="/manage">Management</a>' : ''}</div>
       <div class="pl-setting"><div><strong>Appearance</strong><span>Applies to the app; the reader has its own.</span></div><div class="pl-segment" id="theme-seg">${[['dark', 'Dark'], ['light', 'Light'], ['sepia', 'Sepia']].map(([v, l]) => `<button data-theme="${v}" class="${theme === v ? 'on' : ''}">${l}</button>`).join('')}</div></div>
     </div>
     <div class="pl-card" id="pl-profile"></div>

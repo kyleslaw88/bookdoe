@@ -650,9 +650,6 @@ def _me_public(user: dict[str, Any]) -> dict[str, Any]:
         "is_admin": bool(user.get("is_admin")), "access_scope": user.get("access_scope", "full"),
         "account_type": kind, "auth_method": user.get("_auth_method"),
         "management": kind == "admin" and user.get("_auth_method") != "device",
-        # Display hint only: an admin on a trusted-device lane may still see the link;
-        # /manage asks them to sign in. Grants nothing.
-        "management_available": kind == "admin",
         # Approvals surface in the Player: admins always; adults when an admin assigned
         # them kids. Count only - the kids themselves come from the approvals API.
         "approver_for": len(family.approver_kid_ids(user)) if kind in ("admin", "adult") else 0,
@@ -2058,59 +2055,19 @@ def federated_search(
     q: str = Query(..., min_length=1),
     limit: int = Query(20, ge=1, le=50),
     providers: str | None = Query(None, description="Comma-separated provider names"),
-    title: str | None = Query(None, description="Title of the work being matched; exact title matches rank first"),
-    author: list[str] = Query([], description="Authors of the work being matched; shared authors rank next"),
-    exclude_work_id: str | None = Query(None, description="The work being matched, never offered as its own candidate"),
     user=Depends(auth.require_full_access),
 ):
     provider_list = [p.strip() for p in providers.split(",") if p.strip()] if providers else None
-    return {"items": candidate_service.build_candidates(
-        q, limit=limit, providers=provider_list, title=title, authors=author, exclude_work_id=exclude_work_id)}
+    return {"items": candidate_service.build_candidates(q, limit=limit, providers=provider_list)}
 
 
 # ---------- Metadata discovery ----------
 @app.get("/api/v1/discover")
 def discover(q: str = Query(..., min_length=1), limit: int = Query(20, ge=1, le=50), user=Depends(auth.require_full_access)):
     try:
-        items = metadata.search(q, limit)
+        return {"items": metadata.search(q, limit)}
     except Exception as exc:
-        local = _local_discover_items(q, [], limit)
-        if local:
-            return {"items": local}
         raise HTTPException(502, f"Metadata search failed: {exc}")
-    return {"items": items + _local_discover_items(q, items, limit - len(items))}
-
-
-def _covers_words(item: dict[str, Any], words: list[str]) -> bool:
-    haystack = " ".join([item.get("title") or "", *[c.get("name") or "" for c in item.get("contributors") or []]]).casefold()
-    return all(w in haystack for w in words)
-
-
-def _local_discover_items(q: str, found: list[dict[str, Any]], room: int) -> list[dict[str, Any]]:
-    """Catalog works that match every word of the query (title and author words in any
-    order) when the metadata provider returned none that do, e.g. a title+author query
-    OpenReads cannot answer. They are shaped like provider items; `library_work_id` marks them."""
-    words = q.casefold().split()
-    if room < 1 or not words or any(_covers_words(x, words) for x in found):
-        return []
-    have = {x.get("id") for x in found}
-    out: list[dict[str, Any]] = []
-    for r in search_service.search_local(q, limit=50)["results"]:
-        if r.get("type") != "work":
-            continue
-        work = db.one("SELECT metadata_id, first_publish_date FROM works WHERE id=?", (r["id"],)) or {}
-        item = {
-            "id": work.get("metadata_id"),
-            "library_work_id": r["id"],
-            "title": r["title"],
-            "first_publish_date": work.get("first_publish_date"),
-            "contributors": [{"name": a, "role": "author"} for a in r["authors"]],
-            "series": [{"name": n} for n in r["series"]],
-            "identifiers": r["identifiers"],
-        }
-        if _covers_words(item, words) and item["id"] not in have:
-            out.append(item)
-    return out[:room]
 
 
 def _resolve_cover_quietly(work_id: str) -> None:
@@ -3969,20 +3926,10 @@ def get_failures(user=Depends(auth.require_full_access)):
 
 
 # ---------- OPDS ----------
-def _opds_gate(request: Request, user: dict):
-    """Same gate as auth.require_user: a pending account is refused and a device
-    credential stays inside the Player API lane (which excludes /opds/)."""
-    if auth.is_pending(user):
-        raise HTTPException(403, auth.PENDING_DETAIL)
-    if user.get("_auth_method") == "device":
-        auth._enforce_device_route(request, cookie=auth.is_cookie_device(user))
-    return user
-
-
 def _opds_user(request: Request):
     user = auth.current_user(request)
     if user:
-        return _opds_gate(request, user)
+        return user
     # OPDS readers frequently support HTTP Basic. Use local account credentials.
     header = request.headers.get("authorization", "")
     if header.lower().startswith("basic "):
@@ -3997,11 +3944,11 @@ def _opds_user(request: Request):
         if password.startswith(auth.API_KEY_PREFIX):
             user = auth.user_for_api_key(password)
             if user:
-                return _opds_gate(request, user)
+                return user
         if settings.auth_mode == "local":
             user = auth.opds_basic_login(request, username, password)
             if user:
-                return _opds_gate(request, user)
+                return user
     raise HTTPException(status_code=401, detail="Authentication required", headers={"WWW-Authenticate": f'Basic realm="{settings.app_name} OPDS"'})
 
 

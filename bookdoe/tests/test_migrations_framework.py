@@ -230,7 +230,7 @@ def test_steps_are_ordered_and_named():
     ]
     assert ALL == sorted(ALL) and ALL[:38] == list(range(1, 39))
     assert named[39] == "discover_chat" and named[40] == "duplicate_finder"
-    assert set(ALL) - set(range(1, 39)) <= {39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54}
+    assert set(ALL) - set(range(1, 39)) <= {39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52}
 
 
 
@@ -354,12 +354,6 @@ def test_production_after_d3d036d_is_recorded_not_redone():
     created |= {"ddl:author_monitors"} | {k for k in after if "contributor_aliases" in k}
     # step 52 (series_aliases): the merged-series alias table, empty
     created |= {k for k in after if "series_aliases" in k}
-    # step 53 (users_oidc_linkable): users gains oidc_linkable in place
-    assert "oidc_linkable" in after["ddl:users"] and "oidc_linkable" not in before["ddl:users"]
-    created.add("ddl:users")
-    # step 54 (works_offer_derived_legacy): works gains offer_derived_to_legacy_clients in place (default 0)
-    assert "offer_derived_to_legacy_clients" in after["ddl:works"] and "offer_derived_to_legacy_clients" not in before["ddl:works"]
-    created |= {"ddl:works", "rows:works"}  # every row gains the column (0)
     # step 43 (podcast_schema): podcast shows, seasons, episodes and progress tables, empty
     created |= {k for k in after if "podcast_" in k}
     # Everything the steps above account for is new; nothing else in the production fixture changed.
