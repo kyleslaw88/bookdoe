@@ -232,7 +232,8 @@ struct ItemDetailView: View {
             let headers = (try? model.provider?.mediaHeaders()) ?? [:]
             let url = try await EbookFetcher.localFile(downloads: model.downloads, serverID: sid, detail: d, headers: headers)
             reader = ReaderFile(url: url, format: url.pathExtension.lowercased() == "pdf" ? "pdf" : "epub", title: d.item.title,
-                                itemID: d.item.id, assetID: d.readingAssetID, start: start ?? d.readingPosition?.location)
+                                itemID: d.item.id, assetID: d.readingAssetID, start: start ?? d.readingPosition?.location,
+                                startPercent: start == nil && d.readingPosition?.location == nil ? d.readingPosition?.percent : nil)
         } catch { model.report(error) }
     }
 

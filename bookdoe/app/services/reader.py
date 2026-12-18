@@ -243,7 +243,9 @@ def set_progress(work_id: str, asset_id: str, user_id: str, *, file_id: str | No
     ``percent`` back by more than ``REGRESSION_GUARD`` is refused (``applied: false``,
     ``regressed: true``, stored state returned) unless it says ``seek``. A second player
     starting from an old spot must not overwrite a much further position. The same
-    device moving backward is its own explicit scrub and is applied.
+    device moving backward is its own explicit scrub and is applied. A position written
+    by whisper sync is a mirror of the ebook, not another player, so it never triggers
+    the guard (a listener dragging back from a mirrored place must not snap to it).
     """
     asset = db.one("SELECT id,kind FROM media_assets WHERE id=? AND work_id=?", (asset_id, work_id))
     if not asset:
@@ -261,6 +263,7 @@ def set_progress(work_id: str, asset_id: str, user_id: str, *, file_id: str | No
         ).fetchone()
         if existing is not None and not seek and asset["kind"] == "audiobook" and pct is not None \
                 and existing["percent"] is not None and device_id != existing["device_id"] \
+                and existing["device_id"] != "whispersync" \
                 and pct < existing["percent"] - REGRESSION_GUARD:
             stale = dict(existing)
             stale.update({"asset_id": asset_id, "applied": False, "regressed": True})
@@ -288,9 +291,20 @@ def set_progress(work_id: str, asset_id: str, user_id: str, *, file_id: str | No
         )
         if first_on_work:
             _auto_start_reading(conn, work_id, user_id, t)
+    if device_id != "whispersync":
+        _whisper_sync(work_id, asset_id, user_id, file_id, position, pct, client_updated_at or t, seek)
     return {"asset_id": asset_id, "file_id": file_id, "position": float(position or 0.0), "location": location,
             "percent": pct, "updated_at": t, "device_id": device_id, "client_updated_at": client_updated_at,
             "duration": duration, "applied": True}
+
+
+def _whisper_sync(work_id, asset_id, user_id, file_id, position, pct, written_at, seek=False) -> None:
+    """Mirror the saved position onto the work's other format (services/whispersync.py). Never fails the save."""
+    from . import whispersync
+    try:
+        whispersync.auto(work_id, asset_id, user_id, file_id=file_id, position=position, percent=pct, written_at=written_at, seek=seek)
+    except Exception:  # noqa: BLE001 - a best-effort mirror must not lose the position the person just saved
+        log.warning("whisper sync failed for work %s", work_id, exc_info=True)
 
 
 # Precedence between the reader's automatic read state and the one a person picks in

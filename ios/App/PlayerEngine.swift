@@ -46,6 +46,9 @@ final class PlayerEngine: ObservableObject {
     private var headers: [String: String] = [:]
     private var statusObservers: [NSKeyValueObservation] = []
     private var tracker = PositionTracker()
+    private var startGuard = StartOfBookGuard(savedFraction: nil)
+    /// The next report follows a user scrub: send it with `seek: true`.
+    private var reportAsSeek = false
     private var recoveryAttempts = 0
     private var advanceTask: Task<Void, Never>?
     /// The downloaded copy of an episode for the active server, set by AppModel (the engine does not know the DownloadManager).
@@ -119,7 +122,10 @@ final class PlayerEngine: ObservableObject {
         let start = LocalPosition.resolve(server: detail.position, local: local) ?? PlaybackPosition()
         detail.position = start
         current = detail
-        seek(toTrack: start.trackIndex, offset: start.positionInTrack)
+        let total = detail.totalDuration
+        startGuard = StartOfBookGuard(savedFraction: start.percent ?? (total > 0 ? start.absolutePosition / total : nil))
+        reportAsSeek = false
+        seek(toTrack: start.trackIndex, offset: start.positionInTrack, userInitiated: false)
         updateNowPlaying()
         loadArtwork(for: detail, provider: provider)
         if autoplay { play() }
@@ -212,7 +218,7 @@ final class PlayerEngine: ObservableObject {
         buildItems(for: d)
         playbackError = nil
         isPlaying = false
-        seek(toAbsolute: resumeAt)
+        seek(toAbsolute: resumeAt, userInitiated: false)
         if wasPlaying { play() }
     }
 
@@ -287,15 +293,19 @@ final class PlayerEngine: ObservableObject {
         seek(toAbsolute: d.skipTarget(from: absolutePosition, by: seconds))
     }
 
-    func seek(toAbsolute position: Double) {
+    func seek(toAbsolute position: Double, userInitiated: Bool = true) {
         guard let d = current else { return }
         let total = d.totalDuration
         let loc = d.locate(absolute: total > 0 ? min(position, max(0, total - 1)) : max(0, position))
-        seek(toTrack: loc.index, offset: loc.offset)
+        seek(toTrack: loc.index, offset: loc.offset, userInitiated: userInitiated)
     }
 
-    func seek(toTrack index: Int, offset: Double) {
+    func seek(toTrack index: Int, offset: Double, userInitiated: Bool = true) {
         guard let d = current, let track = d.tracks.first(where: { $0.index == index }) else { return }
+        if userInitiated {
+            startGuard.userScrubbed()
+            reportAsSeek = true
+        }
         let wasPlaying = isPlaying
         player.pause()
         player.removeAllItems()
@@ -353,9 +363,9 @@ final class PlayerEngine: ObservableObject {
     func adopt(serverPosition: PlaybackPosition) {
         guard let d = current else { return }
         if let tid = serverPosition.trackID, let t = d.tracks.first(where: { $0.id == tid }) {
-            seek(toTrack: t.index, offset: serverPosition.positionInTrack)
+            seek(toTrack: t.index, offset: serverPosition.positionInTrack, userInitiated: false)
         } else {
-            seek(toAbsolute: serverPosition.absolutePosition)
+            seek(toAbsolute: serverPosition.absolutePosition, userInitiated: false)
         }
     }
 
@@ -442,10 +452,13 @@ final class PlayerEngine: ObservableObject {
         let track = d.tracks.first { $0.index == trackIndex }
         let total = d.totalDuration
         let abs = absolutePosition
+        // After a load, a start-of-book time must not overwrite a saved place further along (until the user scrubs).
+        if !finished, startGuard.shouldHold(absolute: abs, total: total) { return nil }
         let update = ProgressUpdate(serverID: serverID, itemID: d.item.id, assetID: d.assetID, trackID: track?.id, trackIndex: trackIndex,
                                     positionInTrack: positionInTrack, absolutePosition: abs, duration: total > 0 ? total : track?.durationSeconds,
                                     percent: total > 0 ? min(1, abs / total) : nil, clientUpdatedAt: Date(), sessionID: session?.sessionID,
-                                    isFinished: finished || (total > 0 && abs >= total - 2), listened: listenedSinceReport)
+                                    isFinished: finished || (total > 0 && abs >= total - 2), listened: listenedSinceReport, seek: reportAsSeek)
+        reportAsSeek = false
         listenedSinceReport = 0
         return update
     }

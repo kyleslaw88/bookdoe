@@ -90,6 +90,8 @@ claim is read, and only inside the callback.
 | `BOOKDOE_OIDC_BOOTSTRAP_ADMINS` | empty | comma list of `preferred_username` or `sub` values that become admin on their first sign-in. Setting it also turns off the "first account on an empty install is the admin" rule |
 | `BOOKDOE_OIDC_ALLOWED_GROUPS` | empty | unchanged: when set, a sign-in that creates or links an account must carry one of these groups |
 
+**Linking an existing local account (#936).** An OIDC sign-in adopts an existing, never-linked account by username only when the name is in `BOOKDOE_OIDC_BOOTSTRAP_ADMINS` or an administrator marked the account linkable (`bookdoe oidc-linkable <username>` in the container, a one-time flag cleared on the first link). Otherwise the sign-in is refused with 403 and logged as `auth.oidc_link_refused`.
+
 ### The default, stated plainly
 
 Out of the box Authentik groups are NOT authoritative. A new Authentik identity is

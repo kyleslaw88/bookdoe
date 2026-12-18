@@ -1252,7 +1252,7 @@ function metadataCandidateDialog(id,result){
     try{
       const want=Math.min(shown.length+20,50);
       const d=await api(`/api/v1/discover?q=${encodeURIComponent(q)}&limit=${want}`);
-      const items=d.items||[];
+      const items=(d.items||[]).filter(x=>x.id);  // a catalog-only item has no provider id to link to
       const exhausted=items.length<=shown.length||items.length>=50;
       shown=items;
       out.innerHTML=candidateRows(items);
@@ -1693,7 +1693,7 @@ function paintDiscover(){
   const items=discoverState.items;
   const out=$('#discover-results');
   out.innerHTML = items.length
-    ? `<div class="panel table-wrap"><table><thead><tr><th>Work</th><th>Author</th><th>Series</th><th>Identifiers</th><th></th></tr></thead><tbody>${items.map(x=>`<tr><td><strong>${e(x.title)}</strong><div class="small muted">${e(x.first_publish_date||'')}</div></td><td>${e((x.contributors||[]).filter(c=>c.role==='author').map(c=>c.name).join(', '))}</td><td>${e((x.series||[]).map(s=>s.name+(s.position?' #'+s.position:'')).join(', '))}</td><td>${e((x.identifiers||[]).map(i=>`${i.namespace}: ${i.value}`).slice(0,2).join(' · '))}</td><td><button class="button compact add-meta" data-id="${escAttr(x.id)}">Add</button></td></tr>`).join('')}</tbody></table></div>`
+    ? `<div class="panel table-wrap"><table><thead><tr><th>Work</th><th>Author</th><th>Series</th><th>Identifiers</th><th></th></tr></thead><tbody>${items.map(x=>`<tr><td><strong>${e(x.title)}</strong><div class="small muted">${e(x.first_publish_date||'')}</div></td><td>${e((x.contributors||[]).filter(c=>c.role==='author').map(c=>c.name).join(', '))}</td><td>${e((x.series||[]).map(s=>s.name+(s.position?' #'+s.position:'')).join(', '))}</td><td>${e((x.identifiers||[]).map(i=>`${i.namespace}: ${i.value}`).slice(0,2).join(' · '))}</td><td>${x.library_work_id?`<a class="button secondary compact" href="#library/${escAttr(x.library_work_id)}">In library</a>`:`<button class="button compact add-meta" data-id="${escAttr(x.id)}">Add</button>`}</td></tr>`).join('')}</tbody></table></div>`
     : `<div class="panel"><div class="empty"><strong>No results</strong>Nothing matched “${e(discoverState.q)}”.</div></div>`;
   $$('.add-meta').forEach(b=>b.onclick=async()=>{
     b.disabled=true; b.textContent='Adding…';
@@ -2114,12 +2114,14 @@ async function replaceSearchCandidate(oldId, item) {
   await afterInboxChange('Added to the library');
 }
 
+const scanSeed = c => { const d = c.detected || {}; return { mode: 'text', value: [d.title, ...(d.authors || [])].filter(Boolean).join(' '), title: d.title, authors: d.authors || [], excludeWorkId: c.match_work_id || undefined }; };
+
 function scanCandidateActions(c) {
   const d = c.detected || {}, find = seed => matchSearchDialog({ seed, pickLabel: 'Use this match', onPick: item => useSearchMatchForScan(c.id, item) });
   return [
     ...(c.match_work_id ? [{ label: 'Adopt match', icon: '✓', kind: 'primary', handler: () => adoptScanCandidate(c.id, c.match_work_id) }] : []),
-    { label: 'Find a match', icon: '⌕', kind: c.match_work_id ? 'secondary' : 'primary', handler: () => find({ mode: 'text', value: [d.title, ...(d.authors || [])].filter(Boolean).join(' ') }) },
-    { label: 'Search all providers', icon: '⌕', handler: () => find({ mode: 'text', value: [d.title, ...(d.authors || [])].filter(Boolean).join(' '), providers: 'all' }) },
+    { label: 'Find a match', icon: '⌕', kind: c.match_work_id ? 'secondary' : 'primary', handler: () => find({ ...scanSeed(c), providers: '' }) },
+    { label: 'Search all providers', icon: '⌕', handler: () => find({ ...scanSeed(c), providers: 'all' }) },
     { label: 'Search by ISBN / ASIN / author', icon: '#', handler: () => find(identifierSeed(d.identifiers, d.authors)) },
     { label: 'Edit parsed details', icon: '✎', handler: () => editScanCandidate(c) },
     { label: 'Link to existing book', icon: '🔗', handler: () => workPickerDialog(workId => adoptScanCandidate(c.id, workId)) },
@@ -2136,8 +2138,8 @@ function searchCandidateActions(c) {
   return [
     { label: 'Create local book', icon: '＋', kind: 'primary', handler: () => promoteSearchCandidate(c.id, null) },
     { label: 'Link to existing book', icon: '🔗', handler: () => workPickerDialog(workId => promoteSearchCandidate(c.id, workId)) },
-    { label: 'Search again', icon: '↻', handler: () => again({ mode: 'text', value: c.query || [c.title, ...(c.authors || [])].join(' ') }) },
-    { label: 'Search all providers', icon: '⌕', handler: () => again({ mode: 'text', value: c.query || [c.title, ...(c.authors || [])].join(' '), providers: 'all' }) },
+    { label: 'Search again', icon: '↻', handler: () => again({ mode: 'text', value: c.query || [c.title, ...(c.authors || [])].join(' '), title: c.title, authors: c.authors || [] }) },
+    { label: 'Search all providers', icon: '⌕', handler: () => again({ mode: 'text', value: c.query || [c.title, ...(c.authors || [])].join(' '), title: c.title, authors: c.authors || [], providers: 'all' }) },
     { label: 'Search by ISBN / ASIN / author', icon: '#', handler: () => again(identifierSeed(c.identifiers, c.authors)) },
     { label: 'Leave unmatched', icon: '✕', kind: 'ghost', handler: () => confirmPost('Dismiss this match? It will no longer appear in the Inbox.', `/api/v1/search-candidates/${c.id}/dismiss`, 'Match dismissed') },
   ];
@@ -2236,10 +2238,12 @@ function workPickerDialog(onChoose) {
 // all of them. Every mode is the same call with q set; ISBNs lose spaces and dashes.
 const ALL_PROVIDERS = 'local,openlibrary,hardcover,audiobookdb,googlebooks';
 
-function matchSearchUrl({ mode, q, providers }) {
+function matchSearchUrl({ mode, q, providers, title, authors, excludeWorkId }) {
   const v = mode === 'isbn' ? String(q || '').replace(/[\s-]/g, '') : String(q || '').trim();
   const p = providers === 'all' ? ALL_PROVIDERS : providers;
-  return `/api/v1/search/federated?q=${encodeURIComponent(v)}&limit=25${p ? `&providers=${p}` : ''}`;
+  const ctx = (title ? `&title=${encodeURIComponent(title)}` : '') + (authors || []).map(a => `&author=${encodeURIComponent(a)}`).join('')
+    + (excludeWorkId ? `&exclude_work_id=${encodeURIComponent(excludeWorkId)}` : '');
+  return `/api/v1/search/federated?q=${encodeURIComponent(v)}&limit=25${p ? `&providers=${p}` : ''}${ctx}`;
 }
 
 // The federated endpoint stores every result as a pending search candidate, which the Inbox
@@ -2276,7 +2280,7 @@ function matchSearchDialog({ seed, pickLabel, onPick }) {
     out.innerHTML = '<span class="spinner"></span>';
     try {
       await discardSearchResults(shown);  // search again: the previous results are stale, so they leave the Inbox
-      const items = (await api(matchSearchUrl({ mode: $('#ms-mode', m).value, q, providers: $('#ms-providers', m).value }))).items || [];
+      const items = (await api(matchSearchUrl({ mode: $('#ms-mode', m).value, q, providers: $('#ms-providers', m).value, title: seed.title, authors: seed.authors, excludeWorkId: seed.excludeWorkId }))).items || [];
       items.forEach(i => shown.add(i.id));
       out.innerHTML = items.length ? items.map(i => { const x = searchCandidateModel(i); return `<div class="inbox-item" data-result="${escAttr(i.id)}">${evidenceCard(x.inferred, x.evidence, [{ label: pickLabel, kind: 'primary' }])}</div>`; }).join('')
         : 'No results. Try another provider or a different search.';

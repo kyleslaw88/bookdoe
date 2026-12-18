@@ -349,10 +349,12 @@ public struct ProgressUpdate: Codable, Equatable, Identifiable, Sendable {
     public var isFinished: Bool
     /// Seconds listened since the previous report (Audiobookshelf timeListened).
     public var listened: Double
+    /// True when the user scrubbed (the server then accepts a move backwards).
+    public var seek: Bool
 
     public init(id: UUID = UUID(), serverID: UUID, itemID: String, assetID: String, trackID: String? = nil, trackIndex: Int = 0,
                 positionInTrack: Double = 0, absolutePosition: Double = 0, duration: Double? = nil, percent: Double? = nil,
-                location: String? = nil, clientUpdatedAt: Date = Date(), sessionID: String? = nil, isFinished: Bool = false, listened: Double = 0) {
+                location: String? = nil, clientUpdatedAt: Date = Date(), sessionID: String? = nil, isFinished: Bool = false, listened: Double = 0, seek: Bool = false) {
         self.id = id
         self.serverID = serverID
         self.itemID = itemID
@@ -368,6 +370,32 @@ public struct ProgressUpdate: Codable, Equatable, Identifiable, Sendable {
         self.sessionID = sessionID
         self.isFinished = isFinished
         self.listened = listened
+        self.seek = seek
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, serverID, itemID, assetID, trackID, trackIndex, positionInTrack, absolutePosition, duration, percent, location
+        case clientUpdatedAt, sessionID, isFinished, listened, seek
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        serverID = try c.decode(UUID.self, forKey: .serverID)
+        itemID = try c.decode(String.self, forKey: .itemID)
+        assetID = try c.decode(String.self, forKey: .assetID)
+        trackID = try c.decodeIfPresent(String.self, forKey: .trackID)
+        trackIndex = try c.decode(Int.self, forKey: .trackIndex)
+        positionInTrack = try c.decode(Double.self, forKey: .positionInTrack)
+        absolutePosition = try c.decode(Double.self, forKey: .absolutePosition)
+        duration = try c.decodeIfPresent(Double.self, forKey: .duration)
+        percent = try c.decodeIfPresent(Double.self, forKey: .percent)
+        location = try c.decodeIfPresent(String.self, forKey: .location)
+        clientUpdatedAt = try c.decode(Date.self, forKey: .clientUpdatedAt)
+        sessionID = try c.decodeIfPresent(String.self, forKey: .sessionID)
+        isFinished = try c.decode(Bool.self, forKey: .isFinished)
+        listened = try c.decode(Double.self, forKey: .listened)
+        seek = try c.decodeIfPresent(Bool.self, forKey: .seek) ?? false
     }
 }
 
