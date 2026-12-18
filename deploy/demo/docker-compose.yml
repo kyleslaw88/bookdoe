@@ -8,10 +8,11 @@ services:
     container_name: bookdoe-demo-app
     restart: unless-stopped
     entrypoint: ["/usr/bin/tini","--","/demo/demo-entry.sh"]
-    command: ["uvicorn","app.main:app","--host","0.0.0.0","--port","8787","--proxy-headers","--forwarded-allow-ips=*"]
+    command: ["uvicorn","app.main:app","--host","0.0.0.0","--port","8787","--proxy-headers"]
     env_file: [./demo.env]
     environment:
       BOOKDOE_AUTH_MODE: local
+      BOOKDOE_TRUSTED_PROXIES: ${DEMO_INTERNAL_SUBNET:?set DEMO_INTERNAL_SUBNET, an unused private /24 for the internal network}  # only the edge lives there
       BOOKDOE_SCHEDULER_ENABLED: "0"
       BOOKDOE_LLM_ENABLED: "0"
       BOOKDOE_PUBLIC_URL: ${DEMO_PUBLIC_URL:-http://localhost:8191}
@@ -41,4 +42,6 @@ services:
 networks:
   internal:
     internal: true
+    ipam:
+      config: [{subnet: "${DEMO_INTERNAL_SUBNET:?set DEMO_INTERNAL_SUBNET}"}]
   public: {}

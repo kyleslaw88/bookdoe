@@ -529,14 +529,22 @@ def search_local(q: str, limit: int = 20) -> list[dict[str, Any]]:
     if not q:
         return []
     like = f"%{q}%"
+    words = q.split()
+    # "Last Ride Craig Alanson": every word must hit the title or a contributor name,
+    # in any order, so title+author queries find the work.
+    word_clause = " AND ".join(
+        ["(w.title LIKE ? COLLATE NOCASE OR EXISTS (SELECT 1 FROM v2_work_contributors x JOIN v2_contributors y ON y.id=x.contributor_id"
+         " WHERE x.work_id=w.id AND y.name LIKE ? COLLATE NOCASE))"] * len(words)
+    )
+    word_params = [f"%{w}%" for w in words for _ in (0, 1)]
     with legacy.get_conn() as conn:
         rows = conn.execute(
             """SELECT DISTINCT w.* FROM v2_works w
                LEFT JOIN v2_work_contributors wc ON wc.work_id=w.id
                LEFT JOIN v2_contributors c ON c.id=wc.contributor_id
-               WHERE w.title LIKE ? COLLATE NOCASE OR c.name LIKE ? COLLATE NOCASE
+               WHERE w.title LIKE ? COLLATE NOCASE OR c.name LIKE ? COLLATE NOCASE OR (""" + word_clause + """)
                ORDER BY CASE WHEN w.title LIKE ? COLLATE NOCASE THEN 0 ELSE 1 END,w.title LIMIT ?""",
-            (like, like, q + "%", limit),
+            (like, like, *word_params, q + "%", limit),
         ).fetchall()
         return [canonical_work(r["id"]) for r in rows]
 

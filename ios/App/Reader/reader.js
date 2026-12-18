@@ -13,7 +13,7 @@
     sans: '-apple-system, "Helvetica Neue", Arial, sans-serif',
   };
   let prefs = { theme: 'light', size: 100, font: 'serif', spacing: 1.6, flow: 'paginated' };
-  let book = null, rendition = null, lastCfi = null, startCfi = null, locationsReady = false, lastLoc = null;
+  let book = null, rendition = null, lastCfi = null, startCfi = null, startPercent = null, locationsReady = false, lastLoc = null;
   // Highlights the app wants drawn (id, cfiRange, color name) and bookmarks (id, cfi) to flag the current page.
   const COLORS = { yellow: '#f7d24a', green: '#7ed957', blue: '#6ab7ff', pink: '#ff8fb1' };
   let wantedHighlights = [], paintedHighlights = new Map(), bookmarkList = [];
@@ -150,6 +150,7 @@
   async function open(opts) {
     prefs = Object.assign(prefs, (opts && opts.prefs) || {});
     startCfi = (opts && opts.start) || null;
+    startPercent = (!startCfi && opts && opts.startPercent > 0) ? opts.startPercent : null;   // whisper sync: a share of the book, no CFI
     applyPrefs();
     try {
       const r = await fetch('book');
@@ -172,6 +173,12 @@
       // page is readable first and the percentage arrives when they are ready.
       book.ready.then(() => book.locations.generate(1200)).then(() => {
         locationsReady = true;
+        if (startPercent != null) {   // place the synced percent now that locations exist
+          const cfi = book.locations.cfiFromPercentage(Math.min(1, startPercent));
+          startPercent = null;
+          if (cfi) return rendition.display(cfi);
+        }
+      }).then(() => {
         const loc = rendition.currentLocation();
         if (loc && loc.start) report(loc, false);   // same page, now with a percentage
       }).catch(() => {});

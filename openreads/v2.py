@@ -82,8 +82,10 @@ def search(q: str = Query(..., min_length=1), limit: int = Query(20, ge=1, le=50
         # fewer than the requested limit, which stalls paging short of the answer.
         docs = ol.search(q, limit=min(limit, 50))
     except Exception as exc:
-        if local:
-            return {"items": local[:limit], "source": "local", "warning": f"upstream search failed: {exc}"}
+        # Hardcover may still have it (recent releases Open Library lacks).
+        extra = _hardcover_items(q, limit, {x["id"] for x in local if x}, local)
+        if local or extra:
+            return {"items": (local + extra)[:limit], "source": "local", "warning": f"upstream search failed: {exc}"}
         raise HTTPException(status_code=502, detail=f"Open Library search failed: {exc}")
     seen = {x["id"] for x in local if x}
     items = list(local)
@@ -99,7 +101,38 @@ def search(q: str = Query(..., min_length=1), limit: int = Query(20, ge=1, le=50
         if item["id"] not in seen:
             seen.add(item["id"])
             items.append(item)
+    items += _hardcover_items(q, limit, seen, items)
     return {"items": items[:limit], "source": "local+openlibrary"}
+
+
+def _covers_query(item: dict, words: list[str]) -> bool:
+    haystack = " ".join([item.get("title") or "", *[c.get("name") or "" for c in item.get("contributors") or []]]).lower()
+    return all(w in haystack for w in words)
+
+
+def _hardcover_items(q: str, limit: int, seen: set, have: list[dict]) -> list[dict]:
+    """Works Hardcover lists for the query, when nothing found so far matches every word
+    of it (a title+author query, or a recent release Open Library lacks)."""
+    words = q.lower().split()
+    if not hc.enabled() or any(_covers_query(x, words) for x in have if x):
+        return []
+    out = []
+    try:
+        hits = hc.search_books(q, limit=limit)
+    except Exception:
+        return []
+    for hit in hits:
+        wid = db.get_or_create_work(f"{hc.SYNTHETIC_PREFIX}{hit['id']}", hit["title"])
+        for name in hit["authors"]:
+            norm = aliases.normalize_name(name)
+            if norm:
+                db.link_work_author(wid, db.get_or_create_author(f"{hc.SYNTHETIC_PREFIX}A:{norm}", name))
+        cid = v2db.sync_work(wid)
+        item = v2db.canonical_work(cid) if cid else None
+        if item and item["id"] not in seen:
+            seen.add(item["id"])
+            out.append(item)
+    return out
 
 
 def ingest_search_docs(docs, limit: int) -> list[dict]:
@@ -355,6 +388,15 @@ def resolve(req: ResolveRequest, _: None = Depends(require_api_key)):
             if fresh:
                 seen_ids = {c["id"] for _, c in scored}
                 scored = score_all([c for _, c in scored] + [f for f in fresh if f["id"] not in seen_ids])
+
+        # Open Library lacks recent releases; Hardcover may list the book (Refresh metadata
+        # on a new release otherwise finds nothing to link).
+        if req.upstream and (not scored or scored[0][0] < 0.95):
+            query = " ".join(x for x in [req.title, next(iter(req.authors), None)] if x)
+            seen_ids = {c["id"] for _, c in scored}
+            extra = _hardcover_items(query, 10, seen_ids, [c for _, c in scored])
+            if extra:
+                scored = score_all([c for _, c in scored] + extra)
 
         if scored and scored[0][0] >= 0.95:
             return {"match": scored[0][1], "method": "deterministic", "confidence": scored[0][0]}

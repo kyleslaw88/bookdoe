@@ -54,6 +54,7 @@ public protocol MediaProvider: AnyObject, Sendable {
     func deleteBookmark(_ bookmark: Bookmark, in book: BookRef) async throws
     /// Whether this server can store highlights with notes (ebook markup).
     func supportsHighlights() async -> Bool
+
 }
 
 public extension MediaProvider {

@@ -1,4 +1,6 @@
 """Federated search providers (spec Part XVII.C): per-provider adapters and merging."""
+import json
+
 import httpx
 import pytest
 
@@ -70,47 +72,51 @@ def test_openlibrary_handles_missing_optional_fields(monkeypatch):
 # disabled via enabled() but its mapping logic is still exercised directly
 # below in case the upstream becomes reachable again.
 
-def test_hardcover_provider_is_disabled():
+def test_hardcover_disabled_without_api_key(monkeypatch):
+    monkeypatch.setattr(sp.HardcoverProvider, "_api_key", lambda self: "")
     assert sp.HardcoverProvider().enabled() is False
+    monkeypatch.setattr(sp.HardcoverProvider, "_api_key", lambda self: "tok")
+    assert sp.HardcoverProvider().enabled() is True
 
 
-def test_hardcover_maps_results_to_common_format(monkeypatch):
-    payload = {
-        "results": [
-            {
-                "id": 42,
-                "title": "Hardcover Title",
-                "subtitle": "A Subtitle",
-                "authors": [{"name": "Some Author"}],
-                "series": "Some Series",
-                "isbn": "9781111111111",
-                "release_date": "2020-05-01",
-                "cover_url": "https://example.invalid/cover.jpg",
-            }
-        ]
-    }
-    monkeypatch.setattr(sp.httpx, "Client", _mock_client(_json_handler(payload)))
+def test_hardcover_graphql_search_maps_hits(monkeypatch):
+    monkeypatch.setattr(sp.HardcoverProvider, "_api_key", lambda self: "tok")
+    seen = {}
 
-    results = sp.HardcoverProvider().search("hardcover title", 10)
+    def handler(request):
+        seen["url"] = str(request.url)
+        seen["auth"] = request.headers["authorization"]
+        seen["body"] = json.loads(request.content)
+        doc = {"id": 42, "title": "Last Ride", "author_names": ["Craig Alanson"], "series_names": ["Expeditionary Force"],
+               "release_year": 2026, "isbns": ["9781111111111"], "image": {"url": "https://example.invalid/c.jpg"}}
+        return httpx.Response(200, json={"data": {"search": {"results": {"hits": [{"document": doc}]}}}})
 
-    assert len(results) == 1
+    monkeypatch.setattr(sp.httpx, "Client", _mock_client(handler))
+
+    results = sp.HardcoverProvider().search("Last Ride Craig Alanson", 10)
+
+    assert seen["url"] == "https://api.hardcover.app/v1/graphql"
+    assert seen["auth"] == "Bearer tok"
+    assert seen["body"]["variables"]["q"] == "Last Ride Craig Alanson"
     r = results[0]
-    assert r["title"] == "Hardcover Title"
-    assert r["subtitle"] == "A Subtitle"
-    assert r["authors"] == ["Some Author"]
-    assert r["series"] == ["Some Series"]
-    assert {"namespace": "isbn", "value": "9781111111111"} in r["identifiers"]
+    assert r["title"] == "Last Ride"
+    assert r["authors"] == ["Craig Alanson"]
+    assert r["series"] == ["Expeditionary Force"]
+    assert r["publication_date"] == "2026"
+    assert r["cover_url"] == "https://example.invalid/c.jpg"
     assert {"namespace": "hardcover", "value": "42"} in r["identifiers"]
     assert r["provider"] == "hardcover"
 
 
-def test_hardcover_falls_back_to_data_key(monkeypatch):
-    payload = {"data": [{"id": 1, "title": "Alt Shape"}]}
-    monkeypatch.setattr(sp.httpx, "Client", _mock_client(_json_handler(payload)))
+def test_hardcover_graphql_errors_raise(monkeypatch):
+    monkeypatch.setattr(sp.HardcoverProvider, "_api_key", lambda self: "tok")
+    monkeypatch.setattr(sp.httpx, "Client", _mock_client(_json_handler({"errors": [{"message": "bad"}]})))
+    with pytest.raises(RuntimeError):
+        sp.HardcoverProvider().search("x", 5)
 
-    results = sp.HardcoverProvider().search("alt shape", 10)
 
-    assert results[0]["title"] == "Alt Shape"
+def test_hardcover_is_in_default_providers():
+    assert "hardcover" in sp.DEFAULT_PROVIDERS
 
 
 # -- AudiobookDBProvider ---------------------------------------------------------
@@ -393,11 +399,9 @@ def test_search_federated_defaults_to_local_first_provider_set(monkeypatch):
 
 
 def test_default_providers_excludes_non_functional_providers():
-    # hardcover.app 403s (Cloudflare) and api.audiobookdb.com 404s -- both are
-    # disabled via enabled() and excluded from the default provider set.
-    assert "hardcover" not in sp.DEFAULT_PROVIDERS
+    # api.audiobookdb.com redirects away and is disabled; Hardcover is on via GraphQL (key-gated).
     assert "audiobookdb" not in sp.DEFAULT_PROVIDERS
-    assert sp.DEFAULT_PROVIDERS == ["local", "openlibrary", "googlebooks"]
+    assert sp.DEFAULT_PROVIDERS == ["local", "openlibrary", "googlebooks", "hardcover"]
 
 
 def test_search_federated_ranks_local_results_above_remote_results(monkeypatch):

@@ -2,8 +2,9 @@
 
 Both positions are stored per asset as ``percent`` (0..1 of the book). The ebook and the audiobook of a title are
 different texts read at different speeds, so the match is approximate by design: it is as good as "how far through
-the book" and is meant to land within a few percent. ``plan`` compares them and names the one that moved last as
-the leader; ``apply`` writes the leader's place into the other asset. Nothing here moves a position by itself.
+the book" and is meant to land within a few percent. ``auto`` runs after every saved position (reader.set_progress)
+and writes the same share of the book into the work's other format, so every client resumes from the last position
+with no prompt. An ebook gets a percent and no location; its renderer places the percent itself.
 """
 from __future__ import annotations
 
@@ -16,10 +17,6 @@ from . import tracks as track_order
 # Positions closer than this share of the book count as already in sync (0.02 = 2%).
 TOLERANCE = 0.02
 DEVICE_ID = "whispersync"
-
-
-class WhisperSyncError(ValueError):
-    """The work has nothing to sync, or the target cannot be placed."""
 
 
 def _assets(work_id: str) -> dict[str, dict[str, Any]]:
@@ -74,24 +71,6 @@ def _state(asset: dict[str, Any], user_id: str) -> dict[str, Any] | None:
     return {"asset_id": asset["id"], "kind": asset["kind"], "percent": pct, "updated_at": p["updated_at"]}
 
 
-def plan(work_id: str, user_id: str) -> dict[str, Any]:
-    """Where each side is, which one leads, and whether they already agree within the tolerance."""
-    assets = _assets(work_id)
-    states = {k: _state(a, user_id) for k, a in assets.items()}
-    out: dict[str, Any] = {"work_id": work_id, "tolerance": TOLERANCE, "available": len(assets) == 2,
-                           "ebook": states.get("ebook"), "audiobook": states.get("audiobook"),
-                           "in_sync": None, "leader": None, "target": None}
-    e, a = states.get("ebook"), states.get("audiobook")
-    if not (e and a):
-        return out
-    out["in_sync"] = abs(e["percent"] - a["percent"]) <= TOLERANCE
-    leader, follower = (e, a) if e["updated_at"] >= a["updated_at"] else (a, e)
-    out["leader"] = leader["kind"]
-    if not out["in_sync"]:
-        out["target"] = _target(follower, leader["percent"])
-    return out
-
-
 def _target(follower: dict[str, Any], percent: float) -> dict[str, Any] | None:
     """What the follower's position should become."""
     if follower["kind"] == "audiobook":
@@ -103,21 +82,37 @@ def _target(follower: dict[str, Any], percent: float) -> dict[str, Any] | None:
     return {"asset_id": follower["asset_id"], "kind": "ebook", "percent": percent, "location": None}
 
 
-def apply(work_id: str, user_id: str, *, device_id: str | None = None) -> dict[str, Any]:
-    """Move the trailing side to the leading side's place. Returns the plan taken (``applied`` says whether it moved)."""
-    p = plan(work_id, user_id)
-    if not p["available"]:
-        raise WhisperSyncError("Whisper sync needs both an ebook and an audiobook of this title")
-    if p["leader"] is None:
-        raise WhisperSyncError("Read or listen to one of them first")
-    if p["in_sync"]:
-        p["applied"] = False
-        return p
-    t = p["target"]
+def auto(work_id: str, asset_id: str, user_id: str, *, file_id: str | None, position: float | None,
+         percent: float | None, written_at: float, seek: bool = False) -> bool:
+    """Called after a position is saved: write the equivalent last position for the other format of the work.
+
+    ``written_at`` is when the saved position was made (the device's own clock when it sent one). Nothing is written
+    when the work has no owned file of the other format, the two already agree within ``TOLERANCE``, the audiobook has no
+    durations, or the other side holds a position made after ``written_at``. Returns whether a position was written.
+    """
+    assets = _assets(work_id)
+    src = next((a for a in assets.values() if a["id"] == asset_id), None)
+    if not src or len(assets) != 2:
+        return False
+    other = assets["audiobook" if src["kind"] == "ebook" else "ebook"]
+    pct = percent
+    if pct is None and src["kind"] == "audiobook":
+        pct = audio_percent(asset_id, file_id, position or 0.0)
+    if pct is None:
+        return False
+    theirs = _state(other, user_id)
+    if theirs:
+        row = reader.get_progress(other["id"], user_id)
+        made = row.get("client_updated_at") or row["updated_at"]
+        if made > written_at or abs(theirs["percent"] - pct) <= TOLERANCE:
+            return False
+        # #948: an audiobook's periodic or start-of-playback report (not an explicit scrub) must never pull the
+        # ebook backwards: the app reports ~0 when it opens the book, which wiped the reading position.
+        if src["kind"] == "audiobook" and not seek and pct < theirs["percent"] - TOLERANCE:
+            return False
+    t = _target({"asset_id": other["id"], "kind": other["kind"]}, pct)
     if not t:
-        raise WhisperSyncError("The audiobook has no durations to place a position in")
-    reader.set_progress(work_id, t["asset_id"], user_id, file_id=t.get("file_id"), position=t.get("position"),
-                        location=None, percent=t["percent"], device_id=device_id or DEVICE_ID,
-                        duration=t.get("duration"), seek=True)
-    p["applied"] = True
-    return p
+        return False
+    res = reader.set_progress(work_id, other["id"], user_id, file_id=t.get("file_id"), position=t.get("position"),
+                              location=None, percent=pct, device_id=DEVICE_ID, duration=t.get("duration"), seek=True)
+    return bool(res.get("applied"))

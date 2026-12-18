@@ -1339,6 +1339,14 @@ def set_account_type(user_id: str, kind: str, *, actor: str | None, reason: str 
     return db.one("SELECT * FROM users WHERE id=?", (user_id,))
 
 
+def set_oidc_linkable(user_id: str, linkable: bool = True, *, actor: str | None = None) -> None:
+    """Administrator action: allow (or stop allowing) the next OIDC sign-in with this
+    username to adopt the account. The flag is cleared on the first link."""
+    with db.tx() as conn:
+        conn.execute("UPDATE users SET oidc_linkable=?,updated_at=? WHERE id=?", (int(linkable), db.now(), user_id))
+    db.add_history("auth.oidc_linkable_set", f"oidc_linkable={int(linkable)}", data={"user_id": user_id, "by": actor})
+
+
 def _upsert_external_user(
     username: str, email: str | None, *, source: str, display_name: str | None = None,
     subject: str | None = None, email_verified: bool = False, groups: Any = None,
@@ -1347,7 +1355,8 @@ def _upsert_external_user(
 
     Order: (1) the stored IdP subject, which is stable and unforgeable; (2) a VERIFIED
     email; (3) the username, which only lets an account that has never been linked adopt
-    its first external identity (the documented rollout: create a local administrator,
+    its first external identity, and over OIDC only when the name is a bootstrap admin
+    or the row is marked oidc_linkable (the documented rollout: create a local administrator,
     prove the deployment, switch to OIDC - the administrator keeps the same name, and
     `users.username` is UNIQUE, so an INSERT would collide). Steps 2 and 3 record the
     subject on the row, so every later sign-in matches at step 1 and a different IdP
@@ -1368,6 +1377,16 @@ def _upsert_external_user(
     if not row:
         row = db.one("SELECT * FROM users WHERE username=?", (username,))
         linking = row is not None
+        # A name match alone is not proof of identity: an IdP that lets users pick names
+        # would hand over an unlinked local administrator. OIDC may adopt the row only for
+        # a listed bootstrap admin or a row an administrator marked linkable.
+        if row and source == "oidc" and not row.get("auth_subject") and not (
+            _bootstrap_admin(username, subject) or row.get("oidc_linkable")
+        ):
+            db.add_history("auth.oidc_link_refused",
+                           f"OIDC sign-in as '{username}' refused: the local account is not marked linkable",
+                           data={"user_id": row["id"]})
+            raise HTTPException(status_code=403, detail="An account with that name exists and is not linked to this identity")
     # Never let one IdP identity take over an account already bound to another.
     if row and linking and row.get("auth_subject") and row["auth_subject"] != subj and source == "oidc":
         raise HTTPException(status_code=403, detail="That account is linked to a different identity")
@@ -1377,7 +1396,7 @@ def _upsert_external_user(
             _require_group(source, groups)
         with db.tx() as conn:
             conn.execute(
-                "UPDATE users SET email=COALESCE(?,email),display_name=COALESCE(?,display_name),auth_subject=?,last_login_at=?,updated_at=? WHERE id=?",
+                "UPDATE users SET email=COALESCE(?,email),display_name=COALESCE(?,display_name),auth_subject=?,oidc_linkable=0,last_login_at=?,updated_at=? WHERE id=?",
                 (email, display_name, subj, db.now(), db.now(), row["id"]),
             )
         if linking and row["auth_source"] != source:

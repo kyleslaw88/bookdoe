@@ -27,7 +27,7 @@ Things that are documented limitations rather than vulnerabilities:
 
 - `BOOKDOE_AUTH_MODE=none` disables authentication and is for testing only.
 - `proxy` mode trusts the identity header from the configured proxies; the
-  `--forwarded-allow-ips` caveat is described in `docs/SECURITY.md`.
+  entrypoint limits uvicorn's `--forwarded-allow-ips` to the same list (see `docs/SECURITY.md`).
 - The iOS app allows plain HTTP so it can reach LAN servers; use HTTPS when the
   server is reachable from the Internet.
 
