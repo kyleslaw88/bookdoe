@@ -149,6 +149,8 @@ bookdoe one, and this flow needs no change in Authentik. It is documented in
 | GET | `/progress` | any | all positions (`since`) |
 | PUT | `/progress` | any | batch of position updates |
 | GET | `/progress/{asset}` | any | one position |
+| GET | `/library/{work}/whispersync` | any | whisper sync: this account's ebook and audiobook positions for the work (`ebook`, `audiobook`: `asset_id`, `percent`, `updated_at`), `leader` (the side that moved last), `in_sync` (within `tolerance`, 0.02 of the book) and, when they differ, `target` for the trailing side (audio: `file_id`, `position`; ebook: `percent`, the renderer maps it to its own location) |
+| POST | `/library/{work}/whispersync` | any (CSRF for cookie devices) | move the trailing side to the leader's place; `applied: false` when already in sync; 409 when the work lacks an ebook or audiobook, has no position yet, or the audio has no durations |
 | PUT | `/progress/{asset}` | any | one position update |
 | DELETE | `/progress/{asset}` | any (CSRF for cookie devices) | forget this account's position in the asset ("mark unread"): leaves `/continue`; idempotent; 404 for an asset that is missing or off the account's shelf |
 | GET | `/podcasts/episodes/{episode}/progress` | any | this account's resume position in a podcast episode, keyed by episode id (`null` when none); 404 for an unknown episode |

@@ -85,10 +85,3 @@ the Kotlin version, with the test ported too. See `docs/ANDROID_BUILD.md`.
 - [ ] Docs updated when behaviour or configuration changed (`docs/`, `.env.example`).
 - [ ] Migration added in `bookdoe/app/migrations.py` for any schema change, additive
       where possible, with the upgrade note in `docs/OPERATIONS.md`.
-
-## How releases are made
-
-This repository is published from the maintainer's development repository, one way only: each publish adds a single commit on top of
-`main` after automated checks (secret scans, tests, a smoke test). History is never rewritten. Pull requests opened here are
-reviewed here; the maintainer re-applies accepted changes in the development repository, and the next publish carries them back.
-Releases are tags `vX.Y.Z`.

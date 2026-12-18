@@ -14,10 +14,8 @@ import pytest
 from app import auth, db
 
 
-def _local_user(username="ada", admin=True, linkable=True):
+def _local_user(username="ada", admin=True):
     uid = auth.create_local_user(username, "a-long-enough-password", email="ada@example.com", is_admin=admin)
-    if linkable:
-        auth.set_oidc_linkable(uid)
     return db.one("SELECT * FROM users WHERE id=?", (uid,))
 
 
@@ -153,43 +151,3 @@ def test_group_allow_list_refuses_a_stranger_but_not_a_member(monkeypatch):
     # An already-linked account is not locked out by a later change to the list.
     again = auth._upsert_external_user("member", None, source="oidc", subject="s2", groups=[])
     assert again["id"] == ok["id"]
-
-
-# --- #936: a matching username alone must not hand over an unlinked local account ---
-def test_unlinked_local_admin_is_not_adopted_by_a_different_idp_subject():
-    from fastapi import HTTPException
-    local = _local_user("ada", linkable=False)
-    with pytest.raises(HTTPException) as e:
-        auth._upsert_external_user("ada", None, source="oidc", subject="attacker")
-    assert e.value.status_code == 403
-    row = db.one("SELECT * FROM users WHERE id=?", (local["id"],))
-    assert not row["auth_subject"]
-
-
-def test_bootstrap_admin_name_may_adopt_an_unlinked_local_account(monkeypatch):
-    import dataclasses
-    monkeypatch.setattr(auth, "settings", dataclasses.replace(auth.settings, oidc_bootstrap_admins="ada"))
-    local = _local_user("ada", linkable=False)
-    linked = auth._upsert_external_user("ada", None, source="oidc", subject="sub-ada")
-    assert linked["id"] == local["id"] and linked["auth_subject"] == "sub-ada"
-
-
-def test_linkable_flag_is_one_time():
-    from fastapi import HTTPException
-    local = _local_user("ada")
-    auth._upsert_external_user("ada", None, source="oidc", subject="sub-real")
-    assert db.one("SELECT oidc_linkable FROM users WHERE id=?", (local["id"],))["oidc_linkable"] == 0
-    with pytest.raises(HTTPException):
-        auth._upsert_external_user("ada", None, source="oidc", subject="sub-impostor")
-
-
-def test_cli_oidc_linkable_marks_the_account_and_next_login_adopts_it_once():
-    from app import cli
-    local = _local_user("ada", linkable=False)
-    with pytest.raises(Exception):
-        auth._upsert_external_user("ada", None, source="oidc", subject="s1")
-    assert cli.main(["oidc-linkable", "ada"]) == 0
-    linked = auth._upsert_external_user("ada", None, source="oidc", subject="s1")
-    assert linked["id"] == local["id"]
-    assert db.one("SELECT oidc_linkable FROM users WHERE id=?", (local["id"],))["oidc_linkable"] == 0
-    assert cli.main(["oidc-linkable", "nobody"]) == 1

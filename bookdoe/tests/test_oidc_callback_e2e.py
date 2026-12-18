@@ -100,7 +100,7 @@ def test_full_callback_succeeds_on_a_clean_install(oidc):
 
 def test_full_callback_succeeds_when_a_local_admin_already_exists(oidc):
     """The production scenario: local admin created first, then OIDC enabled."""
-    auth.set_oidc_linkable(auth.create_local_user("ada", "a-long-enough-password", email="old@example.com", is_admin=True))
+    auth.create_local_user("ada", "a-long-enough-password", email="old@example.com", is_admin=True)
     resp = auth.oidc_callback(_request_with_state("st2", "nonce-123"), code="c", state="st2")
     assert resp.status_code == 302
     assert db.one("SELECT COUNT(*) n FROM users")["n"] == 1
@@ -141,7 +141,7 @@ def test_repeat_logins_are_idempotent(oidc):
 
 def test_second_login_does_not_log_account_linked_again(oidc):
     """C4: the link is recorded once; later sign-ins match on the stored sub."""
-    auth.set_oidc_linkable(auth.create_local_user("ada", "a-long-enough-password", is_admin=True))
+    auth.create_local_user("ada", "a-long-enough-password", is_admin=True)
     for i in range(3):
         auth.oidc_callback(_request_with_state(f"l{i}", "nonce-123"), code="c", state=f"l{i}")
     n = db.one("SELECT COUNT(*) n FROM history WHERE event_type='auth.account_linked'")["n"]

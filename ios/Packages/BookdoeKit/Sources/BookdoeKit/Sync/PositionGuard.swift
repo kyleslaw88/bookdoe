@@ -13,25 +13,6 @@ public enum PositionGuard {
     }
 }
 
-/// Keeps a freshly loaded book from reporting a start-of-book position over a saved one further along, until the user scrubs.
-public struct StartOfBookGuard: Equatable, Sendable {
-    /// A position under this fraction of the book counts as "the start".
-    public static let startFraction: Double = 0.01
-
-    private let savedFraction: Double?
-    private var scrubbed = false
-
-    public init(savedFraction: Double?) { self.savedFraction = savedFraction }
-
-    public mutating func userScrubbed() { scrubbed = true }
-
-    /// True when a periodic (non-seek) report at `absolute` of `total` seconds must be held back.
-    public func shouldHold(absolute: Double, total: Double) -> Bool {
-        guard !scrubbed, let saved = savedFraction, saved > Self.startFraction, total > 0 else { return false }
-        return absolute / total < Self.startFraction
-    }
-}
-
 /// The last position the player held on this device, kept so a relaunch can resume from it
 /// when the server copy is older (for example when reports were queued but never delivered).
 public struct LocalPosition: Codable, Equatable, Sendable {

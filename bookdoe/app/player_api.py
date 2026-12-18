@@ -19,7 +19,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from . import auth, db
-from .services import follow, provider_browse, reader, signin, tagging
+from .services import follow, provider_browse, reader, signin, tagging, whispersync
 
 router = APIRouter(prefix="/api/player/v1", tags=["player"])
 
@@ -804,11 +804,6 @@ def _client_formats(request: Request, formats: str | None) -> frozenset[str]:
     return frozenset(wanted & set(derived_svc.PREFERRED_FORMAT.values()))
 
 
-def _offers_derived_to_legacy(w: dict[str, Any]) -> bool:
-    row = db.one("SELECT offer_derived_to_legacy_clients f FROM works WHERE id=?", (w["id"],))
-    return bool(row and row["f"])
-
-
 def _compact(w: dict[str, Any], user: dict[str, Any], accept: frozenset[str] = frozenset()) -> dict[str, Any]:
     """The work summary a constrained client needs: no files, no paths, no acquisition
     state, no monitoring - availability as owned kinds only.
@@ -818,13 +813,6 @@ def _compact(w: dict[str, Any], user: dict[str, Any], accept: frozenset[str] = f
     names the best asset per kind in ``preferred`` (a supported preferred-format copy, else
     the first original); originals always stay in the list."""
     listed = [a for a in w["assets"] if a["status"] == "owned" and (not a.get("derived_from_asset_id") or (a.get("format") or "").lower() in accept)]
-    if not accept and _offers_derived_to_legacy(w):
-        # Stopgap flag: a client that declares no formats gets the converted copy in place
-        # of the original(s) it was derived from. Nothing is deleted; unset the flag to undo.
-        owned_derived = [a for a in w["assets"] if a["status"] == "owned" and a.get("derived_from_asset_id")]
-        sources = {a["derived_from_asset_id"] for a in owned_derived}
-        if owned_derived:
-            listed = [a for a in w["assets"] if a["status"] == "owned" and (a in owned_derived or a["id"] not in sources)]
     owned = sorted({a["kind"] for a in listed if any(not f["missing"] for f in a.get("files", []))})
     assets = []
     for a in listed:
@@ -914,6 +902,25 @@ def library_work(work_id: str, request: Request, response: Response, formats: st
     item["progress"] = reader_svc.progress_for_work(work_id, user["id"])
     item["favorite"] = db.one("SELECT 1 FROM favorites WHERE user_id=? AND work_id=?", (user["id"], work_id)) is not None
     return _conditional(request, response, item)
+
+
+@router.get("/library/{work_id}/whispersync")
+def whispersync_plan(work_id: str, user=Depends(auth.require_user)):
+    """Whisper sync: this account's ebook and audiobook positions for the work, which leads, and whether they agree within `tolerance`."""
+    if not db.one("SELECT 1 FROM works WHERE id=?", (work_id,)) or not tagging.is_visible_to(work_id, user):
+        raise HTTPException(404, "Work not found")
+    return whispersync.plan(work_id, user["id"])
+
+
+@router.post("/library/{work_id}/whispersync")
+def whispersync_apply(work_id: str, _=Depends(auth.require_csrf), user=Depends(auth.require_user)):
+    """Move the trailing side (ebook or audiobook) to where the other one is; a no-op within the tolerance."""
+    if not db.one("SELECT 1 FROM works WHERE id=?", (work_id,)) or not tagging.is_visible_to(work_id, user):
+        raise HTTPException(404, "Work not found")
+    try:
+        return whispersync.apply(work_id, user["id"], device_id=user.get("_device_id"))
+    except whispersync.WhisperSyncError as exc:
+        raise HTTPException(409, str(exc))
 
 
 @router.get("/library/{work_id}/cover")

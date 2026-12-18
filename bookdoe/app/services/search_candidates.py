@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 from typing import Any
 
 from .. import db
@@ -110,39 +109,14 @@ def _explain(merged: dict[str, Any]) -> str:
     return "; ".join(parts)
 
 
-def _fold(text: str | None) -> str:
-    return " ".join(re.sub(r"[^\w\s]", " ", (text or "").casefold()).split())
-
-
-def _context_rank(c: dict[str, Any], title: str, authors: list[str]) -> tuple[int, int]:
-    """Lower sorts first: exact title, then an author in common with the work being matched."""
-    exact = _fold(c.get("title")) == title
-    wanted = {_fold(a) for a in authors if _fold(a)}
-    shared = any(_fold(a) in wanted for a in c.get("authors") or [])
-    return (0 if exact else 1, 0 if shared else 1)
-
-
-def build_candidates(
-    query: str,
-    *,
-    limit: int = 20,
-    providers: list[str] | None = None,
-    title: str | None = None,
-    authors: list[str] | None = None,
-    exclude_work_id: str | None = None,
-) -> list[dict[str, Any]]:
+def build_candidates(query: str, *, limit: int = 20, providers: list[str] | None = None) -> list[dict[str, Any]]:
     """Run a federated search and persist its results as ephemeral candidates.
 
     Per Part XVII.D, remote search results must never create a canonical Work by
     themselves -- rows land in search_candidates only, and stay there until
     promote_candidate() is called on one of them.
     """
-    # With the work's context the list is re-ranked below, so fetch a wide page: flat provider
-    # scores sort alphabetically and the right book can sit past a small limit.
-    fetch_limit = max(limit, 50) if (title or authors) else limit
-    raw_results = search_providers.search_federated(query, limit=fetch_limit, providers=providers)
-    if exclude_work_id:  # the work being matched is never a candidate for itself
-        raw_results = [r for r in raw_results if r.get("local_work_id") != exclude_work_id]
+    raw_results = search_providers.search_federated(query, limit=limit, providers=providers)
 
     merged: dict[str, dict[str, Any]] = {}
     order: list[str] = []
@@ -198,12 +172,8 @@ def build_candidates(
             row = conn.execute("SELECT * FROM search_candidates WHERE id=?", (cid,)).fetchone()
             candidates.append(decode_candidate(dict(row)))
 
-    if title or authors:
-        want_title = _fold(title or query)
-        candidates.sort(key=lambda c: (*_context_rank(c, want_title, authors or []), -(c["match_score"] or 0.0)))
-    else:
-        candidates.sort(key=lambda c: -(c["match_score"] or 0.0))
-    return candidates[:limit]
+    candidates.sort(key=lambda c: -(c["match_score"] or 0.0))
+    return candidates
 
 
 def promote_candidate(candidate_id: str, *, monitored: bool = True, work_id: str | None = None) -> str:
