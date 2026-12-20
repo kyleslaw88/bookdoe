@@ -47,7 +47,7 @@ def world(monkeypatch):
         r = admin.post("/api/v1/auth/setup", json={"username": "ada", "password": "a-very-long-ada-password"})
         ah = {"X-CSRF-Token": r.json()["csrf"]}
         for name, kind in (("jane", "adult"), ("owen", "kid")):
-            assert admin.post("/api/v1/users", json={"username": name, "password": f"a-very-long-{name}-password", "account_type": kind}, headers=ah).status_code == 200
+            assert admin.post("/api/v1/users", json={"username": name, "password": f"a-very-long-{name}-password", "account_type": kind}, headers=ah).status_code == 201
         w = {}
         for title in ("Daniel X 1", "Daniel X 2 Secret", "Daniel X 4 Secret", "Daniel X 6", "Hidden Saga 1", "Hidden Saga 2", "Standalone"):
             wid = migration._find_or_create_stub({"title": title, "author": "Author", "identifiers": {}})
@@ -118,6 +118,20 @@ def test_kid_sees_only_visible_members_and_no_trace_of_hidden_ones(world, who):
     lib = c.get(f"/api/v1/library?series_id={world['series']}&limit=100") if who == "owen" else c.get(f"/api/player/v1/library?series_id={world['series']}")
     assert sorted(i["title"] for i in lib.json()["items"]) == ["Daniel X 1", "Daniel X 6"]
     assert "Secret" not in _all_text(lib)
+
+
+def test_player_series_hides_uncertain_series_unless_asked(world):
+    """#215: the ABS bridge follows the Show-uncertain setting through this flag."""
+    lonely = _add_series("Maybe Saga", [(world["works"]["Standalone"], None)])
+    with db.tx() as conn:
+        conn.execute("INSERT INTO series_assertions(id,work_id,series_id,raw_value,confidence,status,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)",
+                     (db.uid(), world["works"]["Standalone"], lonely, "Maybe Saga", 0.5, "uncertain", db.now(), db.now()))
+    c = world["jane"]
+    default = c.get("/api/player/v1/series").json()["items"]
+    assert lonely not in [s["id"] for s in default] and all(s["uncertain"] is False for s in default)
+    shown = {s["id"]: s for s in c.get("/api/player/v1/series?include_uncertain=true").json()["items"]}
+    assert shown[lonely]["uncertain"] is True and shown[lonely]["name"] == "Maybe Saga"
+    assert shown[world["series"]]["uncertain"] is False
 
 
 def test_kid_gets_404_for_a_series_with_no_visible_member_and_adults_do_not(world):

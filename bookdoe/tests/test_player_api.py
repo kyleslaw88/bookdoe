@@ -338,6 +338,63 @@ def test_batch_progress_applies_the_conflict_rule_per_item(world):
     assert dev.put("/api/player/v1/progress", json={"items": [{"asset_id": aa, "position": 1}] * 101}).status_code == 422
 
 
+def test_a_finished_flag_is_never_cleared_by_an_older_update(world):
+    jane, jh = world["jane"]
+    phone, _, _ = pair(jane, jh, name="Phone"); car, _, _ = pair(jane, jh, name="Car")
+    _, a, fids = world["audio"]
+    # Finished without a client timestamp (an older client): its receipt time dates it.
+    done = phone.put(f"/api/player/v1/progress/{a}", json={"asset_id": a, "file_id": fids[1], "position": 600, "percent": 1.0}).json()
+    assert done["applied"] is True and done["client_updated_at"] is None
+    queued = {"asset_id": a, "file_id": fids[1], "position": 500, "percent": 0.92, "seek": True}
+    r = car.put("/api/player/v1/progress", json={"items": [{**queued, "client_updated_at": done["updated_at"] - 60}]}).json()["items"][0]
+    assert r["applied"] is False and r["finished"] is True and r["percent"] == 1.0
+    assert reader.get_progress(a, jane_id(world))["percent"] == 1.0
+    # Finished is the same line the Continue shelf drops a book at.
+    assert reader.is_finished(1.0) and reader.is_finished(0.995) and not reader.is_finished(0.99) and not reader.is_finished(None)
+    # Latest wins: listening again after the finish clears it.
+    r = car.put("/api/player/v1/progress", json={"items": [{**queued, "position": 10, "percent": 0.51, "client_updated_at": done["updated_at"] + 5}]}).json()["items"][0]
+    assert r["applied"] is True and reader.get_progress(a, jane_id(world))["percent"] == 0.51
+    # A finish with a client timestamp: an older unfinished update is stale under the plain rule.
+    phone.put(f"/api/player/v1/progress/{a}", json={"asset_id": a, "file_id": fids[1], "position": 600, "percent": 1.0, "client_updated_at": done["updated_at"] + 10})
+    r = car.put(f"/api/player/v1/progress/{a}", json={**queued, "client_updated_at": done["updated_at"] + 9}).json()
+    assert r["applied"] is False and r["percent"] == 1.0
+
+
+def test_a_finish_with_a_client_timestamp_is_not_dated_by_its_receipt(world):
+    jane, jh = world["jane"]
+    phone, _, _ = pair(jane, jh, name="Phone"); car, _, _ = pair(jane, jh, name="Car")
+    _, a, fids = world["audio"]
+    # Finished offline at client time 100, received much later (updated_at is the receipt).
+    done = phone.put(f"/api/player/v1/progress/{a}", json={"asset_id": a, "file_id": fids[1], "position": 600, "percent": 1.0, "client_updated_at": 100}).json()
+    assert done["applied"] is True and done["updated_at"] > 102
+    # Made after the finish (102 > 100) but before its receipt: latest wins, so it applies.
+    r = car.put("/api/player/v1/progress", json={"items": [{"asset_id": a, "file_id": fids[1], "position": 500, "percent": 0.92, "seek": True, "client_updated_at": 102}]}).json()["items"][0]
+    assert r["applied"] is True and reader.get_progress(a, jane_id(world))["percent"] == 0.92
+
+
+def jane_id(world):
+    return db.one("SELECT id FROM users WHERE username='jane'")["id"]
+
+
+def test_an_offline_queue_is_applied_in_order_and_shows_as_listening_progress(world):
+    jane, jh = world["jane"]
+    dev, _, _ = pair(jane, jh)
+    w, a, fids = world["audio"]
+    queue = [{"asset_id": a, "file_id": fids[0], "position": p, "percent": round(p / 1200, 4), "client_updated_at": 1000 + p}
+             for p in (60, 120, 180)]
+    r = dev.put("/api/player/v1/progress", json={"items": queue}).json()["items"]
+    assert [i["applied"] for i in r] == [True, True, True] and [i["position"] for i in r] == [60, 120, 180]
+    assert reader.get_progress(a, jane_id(world))["position"] == 180
+    # An entry that the client queued earlier than one already sent is stale, wherever it sits in the batch.
+    r = dev.put("/api/player/v1/progress", json={"items": [{**queue[0], "position": 240, "client_updated_at": 1240},
+                                                           {**queue[0], "position": 200, "client_updated_at": 1200}]}).json()["items"]
+    assert [i["applied"] for i in r] == [True, False] and r[1]["position"] == 240
+    # The web shows it as listening progress (the Continue listening shelf and the work's Resume).
+    cont = jane.get("/api/player/v1/continue?kind=audiobook").json()["items"]
+    assert [(c["work_id"], c["position"]) for c in cont] == [(w, 240)]
+    assert jane.get(f"/api/player/v1/library/{w}").json()["progress"][0]["position"] == 240
+
+
 def test_two_devices_of_two_users_never_cross(world):
     jane, jh = world["jane"]; owen, oh = world["owen"]
     jdev, _, _ = pair(jane, jh); odev, _, _ = pair(owen, oh, name="Owen's reader")

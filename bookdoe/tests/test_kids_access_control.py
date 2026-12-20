@@ -45,7 +45,7 @@ def household(local_mode):
             json={"username": "junior", "password": "a-very-long-kid-password", "access_scope": "kids"},
             headers={"X-CSRF-Token": admin_csrf},
         )
-        assert r.status_code == 200, r.text
+        assert r.status_code == 201, r.text
 
         # Both must be owned to be library-visible at all: since vNext Phase 1 the
         # Library lists owned works, and this fixture is testing the kids boundary,

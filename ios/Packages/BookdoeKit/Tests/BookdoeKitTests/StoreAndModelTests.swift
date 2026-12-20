@@ -43,6 +43,17 @@ final class StoreAndModelTests: XCTestCase {
         XCTAssertEqual(base.resolving("https://cdn.example.com/a.mp3")?.absoluteString, "https://cdn.example.com/a.mp3")
     }
 
+    func testURLResolvingOnlyAcceptsHTTPSchemes() {
+        let base = URL(string: "https://host.example.com/jellyfin/")!
+        XCTAssertEqual(base.resolving("http://cdn.example.com/a.mp3")?.absoluteString, "http://cdn.example.com/a.mp3")
+        XCTAssertEqual(base.resolving("HTTPS://cdn.example.com/a.mp3")?.absoluteString, "HTTPS://cdn.example.com/a.mp3")
+        XCTAssertEqual(base.resolving("covers/1.jpg")?.absoluteString, "https://host.example.com/jellyfin/covers/1.jpg")
+        XCTAssertNil(base.resolving("file:///etc/passwd"))
+        XCTAssertNil(base.resolving("ftp://evil.example.com/payload"))
+        XCTAssertNil(base.resolving("javascript:alert(1)"))
+        XCTAssertNil(base.resolving("data:text/plain,hi"))
+    }
+
     func testDownloadPlanNamesFilesSafely() {
         let server = makeServer(.bookdoe)
         let tracks = [Track(id: "f/1", index: 0, title: "One", url: URL(string: "https://x/api/v1/library/w/files/f1")!, durationSeconds: 10, mimeType: "audio/mp4", sizeBytes: 100),

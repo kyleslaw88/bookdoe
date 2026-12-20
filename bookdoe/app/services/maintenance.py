@@ -47,7 +47,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable
 
 from .. import db
-from . import failures
+from . import failures, notifications
 
 SEVERITIES = ("info", "warning", "error")
 STATUSES = ("open", "acknowledged", "dismissed", "resolved", "repaired")
@@ -167,6 +167,7 @@ def _apply(det: Detector, findings: list[Finding], complete: bool) -> dict[str, 
     t = db.now()
     counts = {"found": len(findings), "opened": 0, "refreshed": 0, "reopened": 0, "auto_resolved": 0}
     seen = {f.fingerprint for f in findings}
+    alerts: list[tuple[str, Finding]] = []  # newly opened or reopened: the issues that need a person again
     with db.tx() as conn:
         for f in findings:
             row = conn.execute("SELECT id,status FROM maintenance_issues WHERE fingerprint=?", (f.fingerprint,)).fetchone()
@@ -180,6 +181,7 @@ def _apply(det: Detector, findings: list[Finding], complete: bool) -> dict[str, 
                 )
                 _event(conn, iid, "detected", {"detector": det.name}, at=t)
                 counts["opened"] += 1
+                alerts.append((iid, f))
                 continue
             reopen = row["status"] in ("resolved", "repaired")
             conn.execute(
@@ -190,6 +192,7 @@ def _apply(det: Detector, findings: list[Finding], complete: bool) -> dict[str, 
             if reopen:
                 _event(conn, row["id"], "reopened", {"detector": det.name, "from": row["status"]}, at=t)
                 counts["reopened"] += 1
+                alerts.append((row["id"], f))
             else:
                 counts["refreshed"] += 1
         if complete and det.kinds:
@@ -204,7 +207,24 @@ def _apply(det: Detector, findings: list[Finding], complete: bool) -> dict[str, 
                 conn.execute("UPDATE maintenance_issues SET status='resolved',resolved_at=? WHERE id=?", (t, r["id"]))
                 _event(conn, r["id"], "auto_resolved", {"detector": det.name}, at=t)
                 counts["auto_resolved"] += 1
+        _notify(conn, det, alerts, t)
     return counts
+
+
+def _notify(conn, det: Detector, alerts: list[tuple[str, Finding]], at: float) -> None:
+    """One maintenance_alert per issue that needs review, rolled up past the cap (P5-30)."""
+    cap = notifications.MAINTENANCE_ALERT_CAP
+    for iid, f in alerts[:cap]:
+        detail = ", ".join(f"{k}: {v}" for k, v in sorted(f.detail.items()))
+        body = f"{f.kind} on {f.subject_type} {f.subject_id}" + (f" ({detail})" if detail else "")
+        notifications.create("maintenance_alert", f.severity, f"Maintenance: {f.kind.replace('_', ' ')}", body,
+                             related_entity_type="maintenance_issue", related_entity_id=iid, conn=conn, at=at)
+    rest = alerts[cap:]
+    if rest:
+        worst = max((f.severity for _, f in rest), key=SEVERITIES.index)
+        kinds = ", ".join(sorted({f.kind for _, f in rest}))
+        notifications.create("maintenance_alert", worst, f"Maintenance: {len(rest)} more issues from {det.name}",
+                             f"Kinds: {kinds}. See the maintenance issue list.", conn=conn, at=at)
 
 
 def _run_one(det: Detector, limit: int | None, seconds: float | None) -> dict[str, Any]:

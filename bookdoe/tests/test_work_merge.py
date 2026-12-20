@@ -649,7 +649,7 @@ def test_merge_endpoint_requires_a_signed_in_admin_and_csrf(tmp_path, local_mode
         d = _populate(tmp_path)
         assert anon.post("/api/v1/works/merge", json=_body(d)).status_code == 401
         r = admin.post("/api/v1/users", json={"username": "jane", "password": "a-very-long-jane-password", "account_type": "adult"}, headers=csrf)
-        assert r.status_code == 200, r.text
+        assert r.status_code == 201, r.text
         jane = adult.post("/api/v1/auth/login", json={"username": "jane", "password": "a-very-long-jane-password"})
         assert adult.post("/api/v1/works/merge", json=_body(d), headers={"X-CSRF-Token": jane.json()["csrf"]}).status_code == 403
         assert admin.post("/api/v1/works/merge", json=_body(d)).status_code == 403  # no CSRF token

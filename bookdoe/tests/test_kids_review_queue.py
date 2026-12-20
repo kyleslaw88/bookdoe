@@ -222,7 +222,7 @@ def household(local_mode, monkeypatch):
         admin_csrf = r.json()["csrf"]
         for username, scope in (("pat", "full"), ("junior", "kids")):
             r = admin.post("/api/v1/users", json={"username": username, "password": f"a-very-long-{username}-password", "access_scope": scope}, headers={"X-CSRF-Token": admin_csrf})
-            assert r.status_code == 200, r.text
+            assert r.status_code == 201, r.text
         wid = _work("Suggested Book")
         tagging.classify_kids_for_work(wid)
         sessions = {"admin": (admin, admin_csrf)}

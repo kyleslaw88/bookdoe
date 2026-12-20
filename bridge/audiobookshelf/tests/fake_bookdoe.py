@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from pathlib import Path
 
 from aiohttp import web
 
@@ -34,7 +35,9 @@ def build_catalogue() -> dict:
     works = [
         work("w-single", "Single File", [ann], [asset("a-single", 1, 90.0)], narrators=nar, series=s1("1")),
         work("w-multi", "Three Parts", [ann], [asset("a-multi", 3, 90.0, "mp3")], series=s1("2")),
-        work("w-nodur", "No Durations", [bob], [asset("a-nodur", 2, None, "mp3")]),
+        # an uncertain series: one book whose only series evidence is uncertain (bookdoe hides it by default)
+        work("w-nodur", "No Durations", [bob], [asset("a-nodur", 2, None, "mp3")],
+             series=[{"id": "se-maybe", "name": "Maybe A Saga", "position": None}]),
         work("w-done", "Finished Book", [bob], [asset("a-done", 1, 60.0)], read_status="finished"),
         work("w-ebook", "Only An Ebook", [bob], [{"id": "a-eb", "kind": "ebook", "format": "epub", "readable": True,
                                                   "duration_seconds": None, "file_count": 1, "size_bytes": 5}]),
@@ -56,7 +59,8 @@ def build_catalogue() -> dict:
              "missing": False, "played": False, "position_seconds": 0},
             {"id": "ep-gone", "title": "Gone", "release_date": "2024-01-16", "duration_seconds": 60.0, "description": "",
              "missing": True, "played": False, "position_seconds": 0}]}]}
-    return {"works": works, "manifests": manifests, "show": show}
+    return {"works": works, "manifests": manifests, "show": show, "uncertain_series": {"se-maybe"},
+            "favorites": {"alice": ["w-multi", "w-ebook", "w-single"], "bob": []}}
 
 
 class FakeBookdoe:
@@ -69,6 +73,7 @@ class FakeBookdoe:
         self.down = False
         self.hang = False
         self.hits: dict[str, int] = {}
+        self.on_disk = {}
 
     # ---- plumbing
     def user_of(self, request: web.Request) -> str | None:
@@ -109,6 +114,7 @@ class FakeBookdoe:
         r.add_get("/api/v1/library/{work}/files/{file}", self.file)
         r.add_get(f"{P}/authors", self.authors)
         r.add_get(f"{P}/series", self.series)
+        r.add_get(f"{P}/favorites", self.favorites)
         r.add_get(f"{P}/continue", self.cont)
         r.add_get(f"{P}/progress", self.progress_all)
         r.add_get(f"{P}/progress/{{asset}}", self.progress_one)
@@ -175,8 +181,13 @@ class FakeBookdoe:
                                 headers={"Content-Range": f"bytes {start}-{end}/{size}", "Accept-Ranges": "bytes"})
         return web.Response(body=data, content_type="audio/mpeg", headers={"Accept-Ranges": "bytes"})
 
+    on_disk: dict[str, Path] = {}  # file id -> a real file, served like bookdoe's route (FileResponse, its type)
+    MIME = {".m4b": "audio/mp4", ".m4a": "audio/mp4", ".mp3": "audio/mpeg"}
+
     async def file(self, request):
         fid = request.match_info["file"]
+        if p := self.on_disk.get(fid):
+            return web.FileResponse(p, headers={"Content-Type": self.MIME.get(p.suffix, "application/octet-stream")})
         for (_, _), (_, files, _) in self.cat["manifests"].items():
             for i, (f, _, size) in enumerate(files):
                 if f == fid:
@@ -193,8 +204,22 @@ class FakeBookdoe:
         return web.json_response({"items": items, "total": len(items), "limit": 1000, "offset": 0})
 
     async def series(self, request):
-        return web.json_response({"items": [{"id": "se-one", "name": "The Series", "book_count": 2, "available_count": 2}],
-                                  "total": 1, "limit": 1000, "offset": 0})
+        """Like bookdoe: uncertain series only with include_uncertain=true (anything else is false)."""
+        show_uncertain = request.query.get("include_uncertain") == "true"
+        seen: dict[str, dict] = {}
+        for w in self.works_for(request["user"]):
+            for s in w["series"]:
+                if show_uncertain or s["id"] not in self.cat["uncertain_series"]:
+                    row = seen.setdefault(s["id"], {"id": s["id"], "name": s["name"], "book_count": 0, "available_count": 0})
+                    row["book_count"] += 1
+                    row["available_count"] += 1
+        items = list(seen.values())
+        return web.json_response({"items": items, "total": len(items), "limit": 1000, "offset": 0})
+
+    async def favorites(self, request):
+        ids = self.cat["favorites"].get(request["user"], [])
+        items = [w for i in ids for w in self.works_for(request["user"]) if w["id"] == i]
+        return web.json_response({"items": items, "total": len(items), "limit": 500, "offset": 0})
 
     # ---- progress
     def _row(self, user, work, asset, file_id, pos, percent, dur=None):
@@ -215,8 +240,13 @@ class FakeBookdoe:
         b, user = await request.json(), request["user"]
         asset = request.match_info["asset"]
         work = next((w["id"] for w in self.cat["works"] if any(a["id"] == asset for a in w["assets"])), "?")
-        self.progress[user][asset] = {**self._row(user, work, asset, b["file_id"], b["position"], b.get("percent"), b.get("duration"))}
-        return web.json_response({"applied": True})
+        old, at = self.progress[user].get(asset), b.get("client_updated_at")
+        # bookdoe's conflict rule (docs/PLAYER_API.md "Conflict rule"): an update no newer than the stored one is stale
+        if old and at is not None and old.get("client_updated_at") is not None and at <= old["client_updated_at"]:
+            return web.json_response({**old, "applied": False, "finished": (old.get("percent") or 0) >= 0.995})
+        row = self._row(user, work, asset, b["file_id"], b["position"], b.get("percent"), b.get("duration"))
+        self.progress[user][asset] = {**row, "client_updated_at": at}
+        return web.json_response({**row, "applied": True})
 
     async def progress_delete(self, request):
         self.progress[request["user"]].pop(request.match_info["asset"], None)

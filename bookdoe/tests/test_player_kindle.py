@@ -94,16 +94,17 @@ def world(monkeypatch, tmp_path, smtp):
         ah = {"X-CSRF-Token": r.json()["csrf"]}
         for name, kind in (("jane", "adult"), ("owen", "kid")):
             admin.post("/api/v1/users", json={"username": name, "password": f"a-very-long-{name}-password", "account_type": kind}, headers=ah)
-        kids = _book(tmp_path, "Kids Book", ("mobi", "epub"), kids=True)
-        adult = _book(tmp_path, "Adult Book", ("azw3",))
+        kids = _book(tmp_path, "Kids Book", ("pdf", "epub"), kids=True)
+        adult = _book(tmp_path, "Adult Book", ("pdf",))
         audio_only = migration._find_or_create_stub({"title": "Audio Only", "author": "A", "identifiers": {}}); helpers.own(audio_only, "audiobook", "m4b")
         cbz = _book(tmp_path, "Comic", ("cbz",))
+        mobi = _book(tmp_path, "Old Kindle Book", ("mobi", "azw3"))
         s = {}
         for name in ("jane", "owen"):
             c = TestClient(app); r = c.post("/api/v1/auth/login", json={"username": name, "password": f"a-very-long-{name}-password"})
             s[name] = (c, {"X-CSRF-Token": r.json()["csrf"]})
         s["ada"] = (admin, ah)
-        yield s, {"kids": kids, "adult": adult, "audio": audio_only, "cbz": cbz}
+        yield s, {"kids": kids, "adult": adult, "audio": audio_only, "cbz": cbz, "mobi": mobi}
 
 
 def test_status_exposes_only_the_sender_and_own_address(world):
@@ -132,12 +133,13 @@ def test_own_email_is_validated_and_audited(world):
     assert db.one("SELECT COUNT(*) n FROM history WHERE event_type='account.kindle_email'")["n"] == 3
 
 
-def test_best_file_is_epub_first_and_only_kindle_formats(world):
+def test_best_file_is_epub_then_pdf_only(world):
     s, w = world
     jane, jh = s["jane"]
     opts = jane.get(f"/api/player/v1/kindle/{w['kids'][0]}").json()["items"]
-    assert [o["format"] for o in opts] == ["epub", "mobi"]
-    assert jane.get(f"/api/player/v1/kindle/{w['adult'][0]}").json()["items"][0]["format"] == "azw3"
+    assert [o["format"] for o in opts] == ["epub", "pdf"]
+    assert jane.get(f"/api/player/v1/kindle/{w['adult'][0]}").json()["items"][0]["format"] == "pdf", "PDF when there is no EPUB"
+    assert jane.get(f"/api/player/v1/kindle/{w['mobi'][0]}").json()["items"] == [], "no conversion: MOBI/AZW3 are not sent"
     assert jane.get(f"/api/player/v1/kindle/{w['audio']}").json()["items"] == []
     assert jane.get(f"/api/player/v1/kindle/{w['cbz'][0]}").json()["items"] == []
 
@@ -150,11 +152,11 @@ def test_send_picks_the_best_file_and_audits_without_a_body(world, smtp):
     assert r.status_code == 200, r.text
     assert r.json()["format"] == "epub" and r.json()["to"] == "jane@kindle.com" and r.json()["filename"].endswith(".epub")
     assert smtp.sent == [{"to": "jane@kindle.com", "from": "bookdoe@home.test", "attachment": "Kids Book.epub"}]
-    h = db.one("SELECT message,data_json,asset_id FROM history WHERE event_type='device.sent'")
+    h = db.one("SELECT message,data_json,asset_id FROM history WHERE event_type='kindle.send'")
     assert h["asset_id"] == w["kids"][1]["epub"] and '"user_id"' in h["data_json"] and "Sent from bookdoe" not in h["data_json"]
-    # Naming the MOBI asset sends that one instead.
-    r = jane.post(f"/api/player/v1/kindle/send/{w['kids'][0]}", json={"asset_id": w["kids"][1]["mobi"]}, headers=jh)
-    assert r.json()["format"] == "mobi"
+    # Naming the PDF asset sends that one instead.
+    r = jane.post(f"/api/player/v1/kindle/send/{w['kids'][0]}", json={"asset_id": w["kids"][1]["pdf"]}, headers=jh)
+    assert r.json()["format"] == "pdf"
     assert jane.post(f"/api/player/v1/kindle/send/{w['kids'][0]}", json={"asset_id": "nope"}, headers=jh).status_code == 400
 
 
@@ -164,9 +166,9 @@ def test_plain_errors_when_nothing_sendable_no_address_or_not_configured(world, 
     r = jane.post(f"/api/player/v1/kindle/send/{w['kids'][0]}", json={}, headers=jh)
     assert r.status_code == 400 and "Kindle email" in r.json()["detail"]
     jane.put("/api/player/v1/kindle", json={"kindle_email": "jane@kindle.com"}, headers=jh)
-    for wid in (w["audio"], w["cbz"][0]):
+    for wid in (w["audio"], w["cbz"][0], w["mobi"][0]):
         r = jane.post(f"/api/player/v1/kindle/send/{wid}", json={}, headers=jh)
-        assert r.status_code == 400 and "no file a Kindle accepts" in r.json()["detail"]
+        assert r.status_code == 400 and "no EPUB or PDF" in r.json()["detail"]
     smtp.fail = True
     r = jane.post(f"/api/player/v1/kindle/send/{w['kids'][0]}", json={}, headers=jh)
     assert r.status_code == 424 and "relay down" in r.json()["detail"], "a relay failure is a 424 with the reason, never a 5xx"
@@ -185,7 +187,7 @@ def test_kid_can_send_only_visible_works(world, smtp):
     owen.put("/api/player/v1/kindle", json={"kindle_email": "owen@kindle.com"}, headers=oh)
     assert owen.get(f"/api/player/v1/kindle/{w['adult'][0]}").status_code == 404
     assert owen.post(f"/api/player/v1/kindle/send/{w['adult'][0]}", json={}, headers=oh).status_code == 404
-    assert owen.post(f"/api/v1/library/{w['adult'][0]}/send/kindle", json={"asset_id": w["adult"][1]["azw3"]}, headers=oh).status_code == 404
+    assert owen.post(f"/api/v1/library/{w['adult'][0]}/send/kindle", json={"asset_id": w["adult"][1]["pdf"]}, headers=oh).status_code == 404
     assert smtp.sent == []
     assert owen.post(f"/api/player/v1/kindle/send/{w['kids'][0]}", json={}, headers=oh).status_code == 200
     assert smtp.sent[0]["to"] == "owen@kindle.com"

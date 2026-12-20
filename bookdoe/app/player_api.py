@@ -25,6 +25,9 @@ router = APIRouter(prefix="/api/player/v1", tags=["player"])
 
 PREF_KEYS = {"reader", "audio", "ui"}  # top-level sections a client may store
 PREF_MAX_BYTES = 8192
+# Applied under the stored `ui` section on read, never written: a person who never chose
+# gets these, and a later change of default reaches them too.
+UI_DEFAULTS = {"sort_order": "title", "theme": "system", "language": "en"}
 
 
 def _etag(payload: Any) -> str:
@@ -54,11 +57,16 @@ class PreferencesRequest(BaseModel):
     ui: dict[str, Any] | None = None
 
 
-def get_preferences(user_id: str) -> dict[str, Any]:
+def _stored_preferences(user_id: str) -> tuple[dict[str, Any], float | None]:
     row = db.one("SELECT prefs_json,updated_at FROM user_preferences WHERE user_id=?", (user_id,))
     prefs = db.json_load(row["prefs_json"], {}) if row else {}
-    return {"reader": prefs.get("reader", {}), "audio": prefs.get("audio", {}), "ui": prefs.get("ui", {}),
-            "updated_at": row["updated_at"] if row else None}
+    return {k: prefs.get(k, {}) for k in PREF_KEYS}, (row["updated_at"] if row else None)
+
+
+def get_preferences(user_id: str) -> dict[str, Any]:
+    prefs, updated_at = _stored_preferences(user_id)
+    return {"reader": prefs["reader"], "audio": prefs["audio"], "ui": {**UI_DEFAULTS, **prefs["ui"]},
+            "updated_at": updated_at}
 
 
 @router.get("/preferences")
@@ -70,8 +78,7 @@ def preferences(request: Request, response: Response, user=Depends(auth.require_
 def put_preferences(req: PreferencesRequest, request: Request, _=Depends(auth.require_csrf), user=Depends(auth.require_user)):
     """Merge the sections sent; sections omitted are kept. Per account, so two people
     on one tablet never share a font size."""
-    current = get_preferences(user["id"])
-    merged = {k: current[k] for k in PREF_KEYS}
+    merged, _ = _stored_preferences(user["id"])
     for k in PREF_KEYS:
         v = getattr(req, k)
         if v is not None:
@@ -949,11 +956,15 @@ def authors(request: Request, response: Response, q: str | None = None, limit: i
 
 
 @router.get("/series")
-def series(request: Request, response: Response, q: str | None = None, limit: int = Query(100, ge=1, le=1000), offset: int = Query(0, ge=0), user=Depends(auth.require_user)):
+def series(request: Request, response: Response, q: str | None = None, include_uncertain: bool = False,
+           limit: int = Query(100, ge=1, le=1000), offset: int = Query(0, ge=0), user=Depends(auth.require_user)):
+    """Uncertain series (one book whose only series evidence is uncertain or rejected) are left out unless
+    `include_uncertain`, like the web Series page's "Show uncertain series"; each item says `uncertain`."""
     from .services import series as series_service
 
-    page = series_service.list_series_page(user, q=q, limit=limit, offset=offset)
-    items = [{"id": s["id"], "name": s["name"], "book_count": s["work_count"], "available_count": s["owned_count"]} for s in page["items"] if s["owned_count"]]
+    page = series_service.list_series_page(user, include_uncertain=include_uncertain, q=q, limit=limit, offset=offset)
+    items = [{"id": s["id"], "name": s["name"], "book_count": s["work_count"], "available_count": s["owned_count"],
+              "uncertain": s["uncertain"]} for s in page["items"] if s["owned_count"]]
     return _conditional(request, response, {"items": items, "total": page["total"], "limit": limit, "offset": offset})
 
 
@@ -1113,8 +1124,8 @@ def sync(since: float | None = Query(None, ge=0), user=Depends(auth.require_user
 # so the device lane is refused here explicitly (it never reaches /api/v1 anyway).
 from .services import devices as devices_svc  # noqa: E402
 
-KINDLE_SEND_BUDGET = 10          # sends per user ...
-KINDLE_SEND_WINDOW = 600.0       # ... per 10 minutes
+KINDLE_SEND_BUDGET = max(1, settings.kindle_sends_per_hour)   # sends per user ...
+KINDLE_SEND_WINDOW = 3600.0                                    # ... per hour (BOOKDOE_KINDLE_SENDS_PER_HOUR)
 _kindle_sends: dict[str, list[float]] = {}
 _EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
 
@@ -1123,17 +1134,26 @@ def kindle_rate_limit(user: dict[str, Any]) -> None:
     now = auth._clock()
     hits = [t for t in _kindle_sends.get(user["id"], []) if now - t < KINDLE_SEND_WINDOW]
     if len(hits) >= KINDLE_SEND_BUDGET:
-        raise HTTPException(429, f"Too many Kindle sends; try again in a few minutes (limit {KINDLE_SEND_BUDGET} per {int(KINDLE_SEND_WINDOW // 60)} minutes)",
+        raise HTTPException(429, f"Too many Kindle sends; try again later (limit {KINDLE_SEND_BUDGET} per {int(KINDLE_SEND_WINDOW // 60)} minutes)",
                             headers={"Retry-After": str(int(KINDLE_SEND_WINDOW - (now - hits[0])) + 1)})
     hits.append(now)
     _kindle_sends[user["id"]] = hits
 
 
+def clean_kindle_email(value: str | None) -> str | None:
+    """The stored form of a Kindle address: None when empty, else a validated address.
+    Every route that writes users.kindle_email goes through this."""
+    if value and ("\r" in value or "\n" in value):   # a header break, even at the ends
+        raise HTTPException(400, "That does not look like an email address")
+    cleaned = (value or "").strip() or None
+    if cleaned and (len(cleaned) > 254 or not _EMAIL_RE.fullmatch(cleaned)):
+        raise HTTPException(400, "That does not look like an email address")
+    return cleaned
+
+
 def set_own_kindle_email(user: dict[str, Any], value: str | None) -> str | None:
     """Validate and store the signed-in person's own Kindle address; audited."""
-    cleaned = (value or "").strip() or None
-    if cleaned and (len(cleaned) > 254 or not _EMAIL_RE.match(cleaned)):
-        raise HTTPException(400, "That does not look like an email address")
+    cleaned = clean_kindle_email(value)
     with db.tx() as conn:
         conn.execute("UPDATE users SET kindle_email=?,updated_at=? WHERE id=?", (cleaned, db.now(), user["id"]))
     db.add_history("account.kindle_email", f"'{user['username']}' {'set' if cleaned else 'cleared'} their Kindle email", data={"user_id": user["id"]})
@@ -1151,8 +1171,10 @@ class KindleEmailRequest(BaseModel):
 
 
 class KindleSendBody(BaseModel):
+    # No recipient field: the address is always the account's saved one, and an unknown
+    # field (a "to" or "kindle_email") is refused rather than silently dropped.
     model_config = ConfigDict(extra="forbid")
-    asset_id: str | None = None   # omitted: the best sendable file is chosen
+    asset_id: str | None = None   # omitted: the EPUB, else the PDF
 
 
 @router.get("/kindle")
@@ -1186,11 +1208,11 @@ def kindle_options(work_id: str, user=Depends(auth.require_user)):
 
 
 @router.post("/kindle/send/{work_id}")
-def kindle_send(work_id: str, req: KindleSendBody, request: Request, _=Depends(auth.require_csrf), user=Depends(auth.require_user)):
+def kindle_send(work_id: str, request: Request, req: KindleSendBody | None = None, _=Depends(auth.require_csrf), user=Depends(auth.require_user)):
     """Send one file of a visible work to this account's Kindle address. Picks the best
     sendable file unless `asset_id` names one. 400 with a plain message when nothing is
     sendable, no address is on file or Send-to-Kindle is not configured; 429 past the
-    per-account limit; 502 when the mail server refused."""
+    per-account limit; 424 when the mail server failed."""
     _no_device(user)
     _visible_or_404(work_id, user)
     if not devices_svc.get_smtp_config()["configured"]:
@@ -1200,8 +1222,9 @@ def kindle_send(work_id: str, req: KindleSendBody, request: Request, _=Depends(a
         raise HTTPException(400, "Add your Kindle email in Settings first")
     options = devices_svc.sendable_assets(work_id)
     if not options:
-        raise HTTPException(400, "This book has no file a Kindle accepts")
-    chosen = next((o for o in options if o["asset_id"] == req.asset_id), None) if req.asset_id else options[0]
+        raise HTTPException(400, "This book has no EPUB or PDF to send to a Kindle")
+    asset_id = req.asset_id if req else None
+    chosen = next((o for o in options if o["asset_id"] == asset_id), None) if asset_id else options[0]
     if not chosen:
         raise HTTPException(400, "That file cannot be sent to a Kindle")
     kindle_rate_limit(user)

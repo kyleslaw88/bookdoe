@@ -775,7 +775,7 @@ def test_trash_endpoints_are_admin_only_with_csrf(tmp_path, local_mode):
         csrf = {"X-CSRF-Token": r.json()["csrf"]}
         rt, w, aid, ids, g = _pair(tmp_path, data=b"P" * 100)
         victim = g["remove"][0]["id"]
-        assert admin.post("/api/v1/users", json={"username": "jane", "password": "a-very-long-jane-password", "account_type": "adult"}, headers=csrf).status_code == 200
+        assert admin.post("/api/v1/users", json={"username": "jane", "password": "a-very-long-jane-password", "account_type": "adult"}, headers=csrf).status_code == 201
         jane = adult.post("/api/v1/auth/login", json={"username": "jane", "password": "a-very-long-jane-password"})
         jcsrf = {"X-CSRF-Token": jane.json()["csrf"]}
         calls = [("get", f"/api/v1/works/{w}/redundant-files", None), ("get", "/api/v1/trash", None),

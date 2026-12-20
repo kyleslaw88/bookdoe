@@ -200,7 +200,7 @@ def _admin_and_user(local):
     csrf = r.json()["csrf"]
     r = admin.post("/api/v1/users", json={"username": "junior", "password": "junior-long-password"},
                    headers={"X-CSRF-Token": csrf})
-    assert r.status_code == 200, r.text
+    assert r.status_code == 201, r.text
     other = TestClient(app, client=("198.51.100.2", 1))
     assert _login(other, "junior", "junior-long-password").status_code == 200
     return admin, csrf, other, r.json()["id"]

@@ -65,9 +65,15 @@ class Settings:
     openreads_url: str = os.getenv("OPENREADS_URL", "http://openreads:8790").rstrip("/")
     openreads_api_key: str = _secret("OPENREADS_API_KEY", "")
     scan_hash_full_max_mb: int = int(os.getenv("BOOKDOE_FULL_HASH_MAX_MB", "64"))
+    # Send to Kindle: books per account per hour, and the largest attachment the mail
+    # relay takes (checked before any SMTP call; Amazon's own cap is 50 MB).
+    kindle_sends_per_hour: int = int(os.getenv("BOOKDOE_KINDLE_SENDS_PER_HOUR", "10"))
+    kindle_max_attachment_mb: int = int(os.getenv("BOOKDOE_KINDLE_MAX_ATTACHMENT_MB", "50"))
     scheduler_enabled: bool = _bool("BOOKDOE_SCHEDULER_ENABLED", True)
     backup_dir: Path = Path(os.getenv("BOOKDOE_BACKUP_DIR", "/config/backups"))
     backup_retention: int = int(os.getenv("BOOKDOE_BACKUP_RETENTION", "14"))
+    # How many of the newest backups GET /api/v1/admin/backups lists (retention still decides what is kept).
+    backup_history: int = int(os.getenv("BOOKDOE_BACKUP_HISTORY", "5"))
     # Optional read-only mount of OpenReads' own database (see docs/OPERATIONS.md). When
     # set and present, the database-backup job also backs it up. Unset = no backup of it.
     openreads_db_path: Path | None = Path(os.environ["BOOKDOE_OPENREADS_DB_PATH"]) if os.getenv("BOOKDOE_OPENREADS_DB_PATH") else None
@@ -88,7 +94,12 @@ class Settings:
     # rate limit, same posture as google_books_api_key above.
     hardcover_api_key: str = _secret("BOOKDOE_HARDCOVER_API_KEY", "")
     audiobookdb_api_key: str = _secret("BOOKDOE_AUDIOBOOKDB_API_KEY", "") or _secret("AUDIOBOOKDB_API_KEY", "")
+    # Metadata source plugins (services/metadata_plugins.py) and their sources.json; unset = <data dir>/plugins.
+    plugin_dir: Path | None = Path(os.environ["BOOKDOE_PLUGIN_DIR"]) if os.getenv("BOOKDOE_PLUGIN_DIR") else None
     developer_mode: bool = _bool("BOOKDOE_DEVELOPER_MODE", False)
+    # Audiobookshelf-compatible routes for third-party players (abs_compat_api.py, docs/COMPAT_ABS.md).
+    # Off by default: the routes are not mounted at all unless this is on.
+    compat_abs: bool = _bool("BOOKDOE_COMPAT_ABS", False)
     # Pre-migration free-space safety margin (fraction, e.g. 0.10 = 10%).
     migration_safety_margin: float = float(os.getenv("BOOKDOE_MIGRATION_SAFETY_MARGIN", "0.10"))
 

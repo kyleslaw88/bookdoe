@@ -1329,12 +1329,12 @@ function assetRow(a,w,full=true){
   // lands on the wrong person.
   const narrators=(a.narrators||[]).map((name,i)=>({name,id:(a.narrator_ids||[])[i]||null})).filter(n=>n.name);
   const owned=a.status==='owned' && files.some(f=>!f.missing);
-  // Kindle accepts EPUB directly today; a Kobo device reads plain EPUB too, but only
+  // Send to Kindle mails the EPUB or PDF as it is (no conversion); a Kobo device reads plain EPUB too, but only
   // a .kepub.epub-suffixed file gets Kobo's per-paragraph reading-position tracking -
   // see kepub.py. Both are delivery of a book already on the shelf, so a kids
   // account gets them too, unlike Search/Monitor which mutate acquisition state.
   const deviceButtons = owned && a.kind==='ebook' ? `
-    <button class="button ghost compact asset-kindle" data-asset="${a.id}">Send to Kindle</button>
+    ${['epub','pdf'].includes((a.primary_format||a.format||'').toLowerCase())?`<button class="button ghost compact asset-kindle" data-asset="${a.id}">Send to Kindle</button>`:''}
     ${(a.primary_format||a.format||'').toLowerCase()==='epub'?`<button class="button ghost compact asset-kobo" data-asset="${a.id}">Download for Kobo</button>`:''}` : '';
   // In-browser reading/listening: EPUB and PDF render in the page, audio streams to an
   // <audio> element. The button reads Resume when this account already has a position.
@@ -2506,13 +2506,13 @@ async function renderSettings(){
   const kids=isKidsScope();
   const tabs = settingsTabsFor(kids
     ? [['users','Accounts'],['about','About']]
-    : [['roots','Library roots'],['indexers','Indexers'],['clients','Download clients'],['naming','Files & naming'],['migration','Migration'],['users','Accounts'],['apikeys','API keys'],['tags','Tags'],['devices','Devices'],['jobs','Jobs'],['conversion','Conversion'],['discover','Discover chat'],['system','System'],['about','About']], acquisitionOn(state.me));
+    : [['roots','Library roots'],['indexers','Indexers'],['clients','Download clients'],['naming','Files & naming'],['migration','Migration'],['users','Accounts'],['apikeys','API keys'],['players','Player apps'],['tags','Tags'],['devices','Devices'],['jobs','Jobs'],['conversion','Conversion'],['discover','Discover chat'],['system','System'],['about','About']], acquisitionOn(state.me));
   const activeTab = tabs.some(([id])=>id===tab) ? tab : tabs[0][0];
   state.settingsTab = activeTab;
   $('#view').innerHTML=`<div class="page-head"><div><h1>Settings</h1><p>${kids?'Your account.':'Integrations, storage behavior, migrations, naming, and system state.'}</p></div></div><div class="tabs" id="settings-tabs">${tabs.map(([id,l])=>`<button class="tab ${activeTab===id?'active':''}" data-stab="${id}">${l}</button>`).join('')}</div><div id="settings-body"></div>`;
   $$('[data-stab]').forEach(b=>b.onclick=()=>{state.settingsTab=b.dataset.stab;renderSettings()}); await renderSettingsTab(activeTab);
 }
-async function renderSettingsTab(tab){const el=$('#settings-body');if(tab==='roots')return settingsRoots(el);if(tab==='indexers')return settingsIndexers(el);if(tab==='clients')return settingsClients(el);if(tab==='naming')return settingsNaming(el);if(tab==='migration')return settingsMigration(el);if(tab==='users')return settingsUsers(el);if(tab==='apikeys')return settingsApiKeys(el);if(tab==='tags')return settingsTags(el);if(tab==='devices')return settingsDevices(el);if(tab==='jobs')return settingsJobs(el);if(tab==='conversion')return settingsConversionTab(el);if(tab==='discover')return settingsDiscover(el);if(tab==='system')return settingsSystem(el);if(tab==='about')return settingsAbout(el);}
+async function renderSettingsTab(tab){const el=$('#settings-body');if(tab==='roots')return settingsRoots(el);if(tab==='indexers')return settingsIndexers(el);if(tab==='clients')return settingsClients(el);if(tab==='naming')return settingsNaming(el);if(tab==='migration')return settingsMigration(el);if(tab==='users')return settingsUsers(el);if(tab==='apikeys')return settingsApiKeys(el);if(tab==='players')return settingsPlayerApps(el);if(tab==='tags')return settingsTags(el);if(tab==='devices')return settingsDevices(el);if(tab==='jobs')return settingsJobs(el);if(tab==='conversion')return settingsConversionTab(el);if(tab==='discover')return settingsDiscover(el);if(tab==='system')return settingsSystem(el);if(tab==='about')return settingsAbout(el);}
 
 async function settingsApiKeys(el){
   const admin=!!state.me?.is_admin;
@@ -2538,6 +2538,23 @@ async function settingsApiKeys(el){
     };
   };
   $$('.key-revoke').forEach(b=>b.onclick=async()=>{if(!confirm(`Revoke "${b.dataset.name}"? Anything using it stops working immediately.`))return;try{await api(`/api/v1/auth/api-keys/${b.dataset.id}`,{method:'DELETE'});toast('Key revoked');renderSettings()}catch(er){toast(er.message,'bad')}});
+}
+// <compat-abs> Player apps: the Audiobookshelf-compatible API toggle and its sign-ins (#211). Pure, so node can test it.
+function compatAbsHtml(cfg, items, admin){
+  const locked = cfg.abs_env_override !== null && cfg.abs_env_override !== undefined;
+  const rows = items.length ? items.map(t=>`<div class="integration-card"><div><strong>${e(t.client||'Player app')}</strong><span>${admin?`${e(t.owner)} · `:''}${t.login_method==='api_key'?'API key':'password'} · signed in ${e(fmtDate(t.created_at))} · ${t.last_used_at?`last used ${e(fmtDate(t.last_used_at))}`:'never used'}</span></div><button class="button ghost compact compat-revoke" data-id="${escAttr(t.id)}">Revoke</button></div>`).join('') : '<p class="muted">No player app is signed in.</p>';
+  return `<div class="setting-section"><h3>Audiobookshelf player apps</h3><p>Lets apps made for an Audiobookshelf server (Plappa, the Audiobookshelf app, ShelfPlayer) sign in to ${e(PRODUCT)}. Off by default. When on, enter <span class="mono">${e(cfg.abs_url)}</span> as the server address in the app and sign in with your ${e(PRODUCT)} user name and password. Accounts that sign in through single sign-on use an API key (Settings &gt; API keys) as the password. Apps get a token for this API only; they cannot reach Management or change the library.</p></div>
+  <div class="panel"><div class="panel-head"><h2>Audiobookshelf API</h2></div><div class="panel-body"><label class="check-line" style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="compat-abs-on" ${cfg.abs_enabled?'checked':''} ${locked||!admin?'disabled':''}> Allow Audiobookshelf player apps</label>${locked?`<p class="muted small">Set by <span class="mono">${e(cfg.abs_env_name)}</span> in the environment; change it there.</p>`:''}</div></div>
+  <div class="panel" style="margin-top:16px"><div class="panel-head"><h2>Signed-in apps</h2></div><div class="panel-body">${rows}</div></div>`;
+}
+// </compat-abs>
+async function settingsPlayerApps(el){
+  const admin=!!state.me?.is_admin;
+  const [cfg,d]=await Promise.all([admin?api('/api/v1/settings/compat'):Promise.resolve({abs_enabled:false,abs_env_override:null,abs_url:location.origin+'/compat/abs'}),api('/api/v1/compat/abs/tokens'+(admin?'?all=true':''))]);
+  el.innerHTML=compatAbsHtml(cfg,d.items,admin);
+  const box=$('#compat-abs-on');
+  if(box)box.onchange=async()=>{try{await api('/api/v1/settings/compat',{method:'PUT',body:{abs_enabled:box.checked}});toast(box.checked?'Audiobookshelf player apps allowed':'Audiobookshelf player apps turned off')}catch(er){box.checked=!box.checked;toast(er.message,'bad')}};
+  $$('.compat-revoke').forEach(b=>b.onclick=async()=>{if(!confirm('Revoke this sign-in? The app has to sign in again.'))return;try{await api(`/api/v1/compat/abs/tokens/${b.dataset.id}`,{method:'DELETE'});toast('Sign-in revoked');renderSettings()}catch(er){toast(er.message,'bad')}});
 }
 async function settingsUsers(el){
   const kids=isKidsScope();

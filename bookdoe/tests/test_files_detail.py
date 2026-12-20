@@ -383,7 +383,7 @@ class TestFileDetailEndpoint:
             json={"username": "junior", "password": "a-very-long-kid-password", "access_scope": "kids"},
             headers={"X-CSRF-Token": admin_csrf},
         )
-        assert r.status_code == 200, r.text
+        assert r.status_code == 201, r.text
 
         kid = TestClient(app)
         r = kid.post("/api/v1/auth/login", json={

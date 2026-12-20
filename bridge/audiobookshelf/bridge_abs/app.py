@@ -24,7 +24,7 @@ from .store import Store
 
 log = logging.getLogger("bridge")
 PUBLIC = {"/login", "/logout", "/auth/refresh", "/ping", "/healthcheck", "/healthz", "/status"}
-PUBLIC_PREFIXES = ("/socket.io", "/bridge/stream/", "/bridge/probe/")
+PUBLIC_PREFIXES = ("/socket.io", "/bridge/stream/", "/bridge/probe/", "/public/session/")
 
 
 def jerr(status: int, message: str) -> web.Response:
@@ -38,7 +38,12 @@ def J(obj, status: int = 200) -> web.Response:
 def scrub(text: str) -> str:
     """Request lines must carry no credential: query tokens and the per-session stream keys are removed."""
     text = re.sub(r"(token=)[^&\s]+", r"\1<redacted>", text)
-    return re.sub(r"(/bridge/(?:stream|probe)/)[^/\s?]+", r"\1<key>", text)
+    return re.sub(r"(/bridge/(?:stream|probe)/|/public/session/)[^/\s?]+", r"\1<key>", text)
+
+
+def unsafe_id(value: str) -> bool:
+    """An id from the path that could step out of the bookdoe path it is put into (`..`, a slash, a backslash)."""
+    return not value or ".." in value or any(c in value for c in "/\\\0")
 
 
 class Bridge:
@@ -108,15 +113,19 @@ async def middleware(request: web.Request, handler):
     started = time.time()
     status = 500
     try:
-        request["json"] = {}
+        request["json"], request["json_list"] = {}, []
         if request.method in ("POST", "PATCH", "PUT") and request.can_read_body:
             try:
                 body = await request.text()
                 parsed = json.loads(body) if body else {}
                 request["json"] = parsed if isinstance(parsed, dict) else {}
+                request["json_list"] = [x for x in parsed if isinstance(x, dict)] if isinstance(parsed, list) else []
             except ValueError:
                 status = 400
                 return jerr(400, "invalid JSON body")
+        if any(unsafe_id(v) for k, v in request.match_info.items() if k != "tail"):
+            status = 404
+            return jerr(404, "not found")
         request["account"] = None
         if not (path in PUBLIC or path.startswith(PUBLIC_PREFIXES)):
             request["account"] = b.account_for_token(_token_of(request))
@@ -288,8 +297,24 @@ async def series_one(request):
     return J(await _acct(request).series_detail(request.match_info["series"], "progress" in request.query.get("include", "")))
 
 
+async def library_collections(request):
+    limit, pg = page_params(request)
+    return J(M.page(limit, pg, await _acct(request).collections(request.match_info["lib"])))
+
+
 async def collection_one(request):
-    raise NotFound("collection")
+    return J(await _acct(request).collection(request.match_info["collection"]))
+
+
+async def search(request):
+    q = request.query.get("q", "").strip()
+    if not q:
+        return jerr(400, "No query string")
+    try:
+        limit = max(1, int(request.query.get("limit", 12)))
+    except ValueError:
+        limit = 12
+    return J(await _acct(request).search(request.match_info["lib"], q, limit))
 
 
 async def items_batch(request):
@@ -338,6 +363,49 @@ async def progress_patch(request):
 async def progress_delete(request):
     await _acct(request).delete_progress(request.match_info["item"])
     return J({})
+
+
+async def progress_all(request):
+    return J({"mediaProgress": await _acct(request).all_progress()})
+
+
+def _inbound(request, item_id) -> str | None:
+    """An item id from a request body, mapped like a path id; None when it is missing or not this user's."""
+    if not isinstance(item_id, str) or not item_id:
+        return None
+    sep = _acct(request).separation
+    try:
+        return sep.inbound(item_id) if sep else item_id
+    except NotFound:
+        return None
+
+
+async def progress_batch(request):
+    """Queued updates from a client that was offline, oldest first (see Account.batch_progress)."""
+    if not request["json_list"]:
+        return jerr(400, "Missing request payload")
+    updates = [(i, b) for b in request["json_list"] if (i := _inbound(request, b.get("libraryItemId")))]
+    await _acct(request).batch_progress(updates)
+    return J({})
+
+
+async def _local_sessions(request, sessions: list) -> list[dict]:
+    """One answer per session, in the order sent; an id that is not this user's is refused like a missing item."""
+    sessions = [s for s in sessions if isinstance(s, dict)]
+    items = [_inbound(request, s.get("libraryItemId")) for s in sessions]
+    synced = iter(await _acct(request).sync_local([(i, s) for i, s in zip(items, sessions, strict=True) if i]))
+    return [next(synced) if i else {"id": s.get("id"), "success": False, "error": "Media item not found"}
+            for i, s in zip(items, sessions, strict=True)]
+
+
+async def session_local(request):
+    res = (await _local_sessions(request, [request["json"]]))[0]
+    return J({}) if res["success"] else jerr(404 if res["error"] == "Media item not found" else 502, res["error"])
+
+
+async def session_local_all(request):
+    sessions = request["json"].get("sessions")
+    return J({"results": await _local_sessions(request, sessions if isinstance(sessions, list) else [])})
 
 
 # ------------------------------------------------------------------ sessions
@@ -399,6 +467,34 @@ async def media_book(request):
     return await a.bd.proxy(request, await a.book_file_path(request.match_info["item"], n))
 
 
+async def item_file(request):
+    """`/api/items/{item}/file/{ino}`: one audio file by the `ino` the item lists, Range kept (Plappa streams this
+    way, with the Bearer header or `?token=`). `.../download` is the same bytes as an attachment (the official app's
+    offline download, one request per file of a multipart book)."""
+    a = _acct(request)
+    path, name = await a.file_by_ino(request.match_info["item"], request.match_info["ino"])
+    extra = {"Content-Disposition": f'attachment; filename="{name}"'} if request.path.endswith("/download") else None
+    return await a.bd.proxy(request, path, extra)
+
+
+async def public_track(request):
+    """`/public/session/{sid}/track/{index}`: the stream URL the official app builds itself (ABS 2.22 and later),
+    track index from 1. As in Audiobookshelf the open session's id is the credential (128 random bits); a session
+    id from before that, 64 bits, also needs its owner's token."""
+    b: Bridge = request.app["bridge"]
+    sid = request.match_info["sid"]
+    rec = b.store.sessions.get(sid)
+    acct = b.accounts.get(rec["user"]) if rec else None
+    if not acct or (len(sid) < 36 and b.account_for_token(_token_of(request)) is not acct):
+        raise NotFound("session")
+    try:
+        n = int(request.match_info["index"]) - 1
+    except ValueError:
+        raise NotFound("track") from None
+    b.store.touch_session(sid)
+    return await acct.bd.proxy(request, await acct.stream_path(rec, n))
+
+
 async def media_episode(request):
     a = _acct(request)
     return await a.bd.proxy(request, f"/api/player/v1/podcasts/episodes/{request.match_info['ep']}/audio")
@@ -439,7 +535,8 @@ ROUTES = [
     ("GET", "/api/libraries/{lib}/items", library_items),
     ("GET", "/api/libraries/{lib}/narrators", narrators), ("GET", "/api/libraries/{lib}/authors", authors),
     ("GET", "/api/libraries/{lib}/series", library_series),
-    ("GET", "/api/libraries/{lib}/collections", empty_pages), ("GET", "/api/libraries/{lib}/playlists", empty_pages),
+    ("GET", "/api/libraries/{lib}/collections", library_collections), ("GET", "/api/libraries/{lib}/playlists", empty_pages),
+    ("GET", "/api/libraries/{lib}/search", search),
     ("GET", "/api/libraries/{lib}/personalized", personalized),
     ("GET", "/api/authors/{author}", author_one), ("GET", "/api/series/{series}", series_one),
     ("GET", "/api/collections/{collection}", collection_one),
@@ -447,13 +544,18 @@ ROUTES = [
     ("GET", "/api/items/{item}/cover", cover),
     ("POST", "/api/items/{item}/play", play), ("POST", "/api/items/{item}/play/{ep}", play),
     ("GET", "/api/me", me), ("GET", "/api/me/items-in-progress", items_in_progress),
+    ("GET", "/api/me/progress", progress_all), ("PATCH", "/api/me/progress/batch/update", progress_batch),
     ("GET", "/api/me/progress/{item}", progress_get), ("GET", "/api/me/progress/{item}/{ep}", progress_get),
     ("PATCH", "/api/me/progress/{item}", progress_patch), ("PATCH", "/api/me/progress/{item}/{ep}", progress_patch),
     ("DELETE", "/api/me/progress/{item}", progress_delete),
-    ("GET", "/api/session/{sid}", session_get), ("POST", "/api/session/{sid}/sync", session_sync),
+    ("POST", "/api/session/local", session_local), ("POST", "/api/session/local-all", session_local_all),
+    ("GET", "/api/session/{sid}", session_get),("POST", "/api/session/{sid}/sync", session_sync),
     ("POST", "/api/session/{sid}/close", session_close),
     ("GET", "/bridge/stream/{key}/{n}", stream), ("GET", "/bridge/probe/{key}", probe_media),
     ("GET", "/bridge/media/{item}/{n}", media_book), ("GET", "/bridge/media-ep/{ep}", media_episode),
+    *[(m, path, h) for m in ("GET", "HEAD") for path, h in (
+        ("/api/items/{item}/file/{ino}", item_file), ("/api/items/{item}/file/{ino}/download", item_file),
+        ("/public/session/{sid}/track/{index}", public_track))],
 ]
 
 

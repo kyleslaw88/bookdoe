@@ -638,7 +638,14 @@ async function renderFind(kind, id, since = Date.now(), token = routeSeq, quiet 
   const live = () => token === routeSeq && location.hash === `#find/${kind}/${id}`;
   if (!live()) return;
   if (!quiet) view.innerHTML = '<div class="pl-skeleton"></div>'; // a refresh of a loading page keeps the list on screen
-  const d = await api(`/api/player/v1/${kind === 'author' ? 'authors' : 'series'}/${encodeURIComponent(id)}`);
+  let d;
+  try {
+    d = await api(`/api/player/v1/${kind === 'author' ? 'authors' : 'series'}/${encodeURIComponent(id)}`);
+  } catch (er) {
+    // A failed provider lookup (#875) still paints the page with Monitor and Try again; a failed background poll keeps the list on screen.
+    if (quiet) throw er;
+    d = { name: null, total: 0, books: [], series: [], monitor: null, error: er.message };
+  }
   if (!live()) return; // the user left this page while the request was out: never paint over the new route
   const rowHtml = (b, i) => `<div class="pl-result"><div><strong>${b.position ? e(b.position) + '. ' : ''}${e(b.title)}</strong><span>${e((b.authors || []).join(', '))}${b.year ? ' · ' + e(String(b.year).slice(0, 4)) : ''} · ${FIND_STATE[b.state]}</span></div>${b.state === 'missing' ? `<button class="pl-button small find-req" data-i="${i}">Request</button>` : b.work_id ? `<a class="pl-button quiet small" href="#library/${e(b.work_id)}">Open</a>` : ''}</div>`;
   const rows = d.books.map(rowHtml).join('');
@@ -646,7 +653,12 @@ async function renderFind(kind, id, since = Date.now(), token = routeSeq, quiet 
   const acts = kind === 'author'
     ? `<button class="pl-button small" id="find-monitor">${d.monitor ? 'Monitored ✓' : 'Monitor author'}</button>`
     : `<button class="pl-button small" id="find-all">Get whole series</button> <button class="pl-button quiet small" id="find-monitor">${d.monitor ? 'Monitored ✓' : 'Monitor series'}</button>`;
-  view.innerHTML = `<h1 class="pl-h1">${e(d.name)}</h1><p class="pl-muted pl-small">${d.total} books${d.monitor ? ' · Monitored' : ''}</p><p>${acts} <span id="find-msg" class="pl-muted pl-small" role="status"></span></p>${d.loading ? `<p class="pl-muted pl-small" id="find-loading" role="status">${e(d.note || 'Still loading more books…')}</p>` : ''}${series ? `<p>${series}</p>` : ''}<div id="find-rows">${rows || '<div class="pl-empty"><strong>No books found</strong></div>'}</div>${d.has_more ? '<p><button class="pl-button quiet small" id="find-more">Show more</button></p>' : ''}`;
+  const empty = d.error
+    ? `<div class="pl-error" id="find-error" role="alert">Could not load the books: ${e(d.error)} <button class="pl-button quiet small" id="find-retry">Try again</button></div>`
+    : '<div class="pl-empty"><strong>No books found</strong></div>';
+  view.innerHTML = `<h1 class="pl-h1">${e(d.name || (kind === 'author' ? 'Author' : 'Series'))}</h1>${d.error ? '' : `<p class="pl-muted pl-small">${d.total} books${d.monitor ? ' · Monitored' : ''}</p>`}<p>${acts} <span id="find-msg" class="pl-muted pl-small" role="status"></span></p>${d.loading ? `<p class="pl-muted pl-small" id="find-loading" role="status">${e(d.note || 'Still loading more books…')}</p>` : ''}${series ? `<p>${series}</p>` : ''}<div id="find-rows">${rows || empty}</div>${d.has_more ? '<p><button class="pl-button quiet small" id="find-more">Show more</button></p>' : ''}`;
+  const retry = $('#find-retry');
+  if (retry) retry.onclick = () => renderFind(kind, id).catch(er => toast(er.message, 'bad'));
   if (d.loading && Date.now() - since < FIND_POLL_MAX_MS) setTimeout(() => { if (live() && $('#find-loading')) renderFind(kind, id, since, token, true).catch(() => {}); }, FIND_POLL_MS);
   const more = $('#find-more');
   if (more) more.onclick = async () => {

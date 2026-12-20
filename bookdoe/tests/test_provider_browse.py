@@ -375,6 +375,87 @@ def test_author_that_fails_with_nothing_in_the_library_is_still_a_502_after_the_
     assert pat.get(f"{P}/authors/c-nd").status_code == 502
 
 
+# ---------- #875: browser-verify run 12159, checks 2 and 5 ----------
+GOODWIN_11 = ["Hiding the Past", "The Lost Ancestor", "The Orange Lilies", "The America Ground", "The Wicked Trade", "The Missing Man",
+              "The Wychwood Chase", "The Sterling Affair", "The Chester Sacrifice", "The Fallen Soldier", "Unknown Unknowns"]
+FIND_STATE = {"owned": "In the library", "requested": "Requested", "in_library": "In the catalogue", "missing": "Not requested"}  # player.js
+
+
+def _browser_verify_seed():
+    """The book scripts/browser-verify-seed.py owns, made the same way."""
+    import helpers_seed
+    from app.services import migration
+    wid = migration._find_or_create_stub({"title": "The Spyglass File", "author": "Nathan Dylan Goodwin", "identifiers": {}})
+    helpers_seed.own(wid)
+    return wid
+
+
+def _marks(page):
+    """The counts browser-verify check 2 asserts on."""
+    counts = dict.fromkeys(FIND_STATE.values(), 0)
+    for b in page["books"]:
+        counts[FIND_STATE[b["state"]]] += 1
+    return counts
+
+
+def _goodwin(monkeypatch, titles):
+    works = [{"id": f"ol-{i}", "title": t, "contributors": [{"name": "Nathan Dylan Goodwin", "role": "author"}], "series": []} for i, t in enumerate(titles)]
+    monkeypatch.setattr(metadata, "contributor_works", lambda mid, refresh=False, hydrate=True: works)
+
+
+def test_find_state_labels_match_the_player():
+    from pathlib import Path
+    js = (Path(__file__).resolve().parents[1] / "app" / "static" / "player.js").read_text()
+    assert "const FIND_STATE = { " + ", ".join(f"{k}: '{v}'" for k, v in FIND_STATE.items()) + " };" in js
+
+
+def test_seeded_owned_book_is_in_the_library_when_the_provider_bibliography_lacks_it(families, monkeypatch):
+    # Run 12159: Open Library's 11 Goodwin works had no Spyglass File, so nothing matched and the page
+    # showed Not requested 11, In the library 0. The library's own copy must still be listed as owned.
+    _provider(monkeypatch)
+    _goodwin(monkeypatch, GOODWIN_11)
+    wid = _browser_verify_seed()
+    pat, _ = families["s"]["pat"]
+    page = pat.get(f"{P}/authors/c-nd").json()
+    assert _marks(page) == {"In the library": 1, "Requested": 0, "In the catalogue": 0, "Not requested": 11}
+    assert [(b["title"], b["work_id"]) for b in page["books"] if b["state"] == "owned"] == [("The Spyglass File", wid)]
+
+
+def test_seeded_owned_book_matches_the_provider_row_by_title_and_author(families, monkeypatch):
+    _provider(monkeypatch)
+    _goodwin(monkeypatch, GOODWIN_11 + ["The Spyglass File (Forensic Genealogist #5)"])
+    wid = _browser_verify_seed()
+    pat, _ = families["s"]["pat"]
+    page = pat.get(f"{P}/authors/c-nd").json()
+    assert _marks(page) == {"In the library": 1, "Requested": 0, "In the catalogue": 0, "Not requested": 11}
+    owned = [b for b in page["books"] if b["state"] == "owned"]
+    assert [(b["metadata_id"], b["work_id"]) for b in owned] == [("ol-11", wid)] and page["total"] == 12
+
+
+def test_author_with_nothing_in_the_library_and_a_slow_provider_is_a_partial_page_not_a_502(families, monkeypatch):
+    # Run 12159's Terry Pratchett 502: the request waited on the whole bibliography and timed out after 30s.
+    import threading
+    from app.services import provider_browse
+    _provider(monkeypatch)
+    gate = threading.Event()
+
+    def slow(mid, refresh=False, hydrate=True):
+        if not hydrate:
+            return []
+        gate.wait(10)
+        return _works()
+    monkeypatch.setattr(metadata, "contributor_works", slow)
+    monkeypatch.setattr(provider_browse, "AUTHOR_WAIT", 0.05)
+    pat, _ = families["s"]["pat"]
+    r = pat.get(f"{P}/authors/c-nd")
+    assert r.status_code == 200, r.text
+    assert r.json()["loading"] is True and r.json()["books"] == []
+    gate.set()
+    provider_browse._authors["c-nd"]["done"].wait(5)
+    body = pat.get(f"{P}/authors/c-nd").json()
+    assert body["loading"] is False and _marks(body)["Not requested"] == 3 and _marks(body)["In the library"] == 0
+
+
 def test_request_all_counts_real_failures_and_marks_library_matched_books_requested(families, monkeypatch):
     _provider(monkeypatch); _own_upsert(monkeypatch)
     pat, ph = families["s"]["pat"]

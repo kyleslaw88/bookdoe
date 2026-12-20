@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import re
 import sqlite3
+import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -169,3 +172,109 @@ def list_backups() -> list[dict[str, Any]]:
             'created_at': data.get('created_at'),
         })
     return items
+
+
+def history(limit: int | None = None) -> list[dict[str, Any]]:
+    """The newest ``limit`` backups (default BOOKDOE_BACKUP_HISTORY) with timestamp and size."""
+    limit = settings.backup_history if limit is None else int(limit)
+    items = list_backups()[:max(1, limit)]
+    for item in items:
+        if not item['created_at']:
+            item['created_at'] = datetime.fromtimestamp(item['mtime'], timezone.utc).isoformat()
+    return items
+
+
+class RestoreError(Exception):
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+RESTORE_TOKEN_TTL = 600
+# A restore replaces every row, so the upload alone is not enough: the caller first asks for a
+# short-lived token bound to its own account and sends it back with the file.
+_RESTORE_TABLES = ('works', 'users', 'schema_migrations')
+
+
+def _restore_sig(user_id: str, expires: int) -> str:
+    return hmac.new(settings.secret_key.encode(), f'restore|{user_id}|{expires}'.encode(), hashlib.sha256).hexdigest()
+
+
+def restore_token(user_id: str) -> dict[str, Any]:
+    """Confirmation token for one restore by this user, valid RESTORE_TOKEN_TTL seconds."""
+    expires = int(time.time()) + RESTORE_TOKEN_TTL
+    return {'token': f'{expires}.{_restore_sig(user_id, expires)}', 'expires_at': expires}
+
+
+def check_restore_token(token: str | None, user_id: str) -> bool:
+    """True when ``token`` came from restore_token() for this user and has not expired."""
+    expires, _, sig = (token or '').partition('.')
+    if not expires.isdigit() or int(expires) < time.time():
+        return False
+    return hmac.compare_digest(sig, _restore_sig(user_id, int(expires)))
+
+
+def _verify_upload(path: Path) -> None:
+    """Raise RestoreError unless ``path`` is an intact SQLite database with bookdoe's core tables."""
+    try:
+        conn = sqlite3.connect(f'file:{path}?mode=ro', uri=True)
+        try:
+            check = conn.execute('PRAGMA integrity_check').fetchone()
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        finally:
+            conn.close()
+    except sqlite3.DatabaseError as exc:
+        raise RestoreError('integrity_check_failed', f'Integrity check failed: {exc}') from exc
+    if not check or check[0] != 'ok':
+        raise RestoreError('integrity_check_failed', f'Integrity check failed: {check[0] if check else "no result"}')
+    missing = [t for t in _RESTORE_TABLES if t not in tables]
+    if missing:
+        raise RestoreError('not_bookdoe', f'Not a bookdoe database (missing tables: {", ".join(missing)})')
+
+
+def _copy_into_live(source: Path) -> None:
+    """Overwrite the live database page by page via the backup API: unlike a file swap this
+    keeps the WAL consistent for connections other requests have open."""
+    src = sqlite3.connect(f'file:{source}?mode=ro', uri=True, timeout=30)
+    dst = sqlite3.connect(str(settings.db_path), timeout=30)
+    try:
+        dst.execute('PRAGMA busy_timeout=30000')
+        src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
+
+
+def restore_database(data: bytes) -> dict[str, Any]:
+    """Verify an uploaded database and replace the live one with it.
+
+    The live database is first saved as a ``prerestore`` backup. After the copy the schema
+    is brought up to date (init_db); if that fails the pre-restore copy is put back."""
+    from .. import db
+
+    if not data:
+        raise RestoreError('integrity_check_failed', 'Integrity check failed: the upload is empty')
+    settings.backup_dir.mkdir(parents=True, exist_ok=True)
+    upload = settings.backup_dir / f'.restore-upload-{uuid.uuid4().hex}.tmp'
+    try:
+        upload.write_bytes(data)
+        _verify_upload(upload)
+        with db._lock:
+            pre = create_backup(prefix='prerestore', retention=settings.migration_backup_retention)
+            try:
+                _copy_into_live(upload)
+            except sqlite3.Error as exc:
+                raise RestoreError('restore_failed', f'The database refused the restore: {exc}') from exc
+            try:
+                db.init_db()
+            except Exception as exc:
+                _copy_into_live(settings.backup_dir / pre['database'])
+                raise RestoreError('restore_failed', f'The restored database could not be upgraded, the previous one is back: {exc}') from exc
+    finally:
+        upload.unlink(missing_ok=True)
+    return {
+        'restored': True,
+        'size_bytes': len(data),
+        'sha256': hashlib.sha256(data).hexdigest(),
+        'pre_restore_backup': pre['database'],
+    }

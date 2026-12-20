@@ -367,7 +367,7 @@ def household(monkeypatch):
         assert r.status_code == 200, r.text
         admin_csrf = r.json()["csrf"]
         r = admin.post("/api/v1/users", json={"username": "junior", "password": "a-very-long-kid-password", "access_scope": "kids"}, headers={"X-CSRF-Token": admin_csrf})
-        assert r.status_code == 200, r.text
+        assert r.status_code == 201, r.text
         kid = TestClient(main_module.app)
         r = kid.post("/api/v1/auth/login", json={"username": "junior", "password": "a-very-long-kid-password"})
         yield {"admin": admin, "admin_csrf": admin_csrf, "kid": kid, "kid_csrf": r.json()["csrf"]}

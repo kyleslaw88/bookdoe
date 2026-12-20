@@ -55,7 +55,7 @@ def home(local_mode, tmp_path):
         r = admin.post("/api/v1/auth/setup", json={"username": "ada", "password": PW.format("admin")})
         h = {"X-CSRF-Token": r.json()["csrf"]}
         for name, scope in (("owen", "kids"), ("jane", "full")):
-            assert admin.post("/api/v1/users", json={"username": name, "password": PW.format(name), "access_scope": scope}, headers=h).status_code == 200
+            assert admin.post("/api/v1/users", json={"username": name, "password": PW.format(name), "access_scope": scope}, headers=h).status_code == 201
         shelf = _audiobook(tmp_path, "On The Shelf")
         tagging.add_tag(shelf[0], tagging.kids_tag_id())
         hidden = _audiobook(tmp_path, "Not For Kids")

@@ -121,7 +121,8 @@ async def test_full_sync_parses_with_the_real_client(alice):
     assert [n.name for n in await alice.get_library_narrators(library_id=book_lib.id_)] == ["Nia Narrator"]
     series = await collect(alice.get_library_series(library_id=book_lib.id_))
     assert [s.name for s in series] == ["The Series"] and [b.id_ for b in series[0].books] == ["w-single_a-single", "w-multi_a-multi"]
-    assert await collect(alice.get_library_collections(library_id=book_lib.id_)) == []
+    cols = await collect(alice.get_library_collections(library_id=book_lib.id_))
+    assert [(c.name, [b.id_ for b in c.books]) for c in cols] == [("Favorites", ["w-multi_a-multi", "w-single_a-single"])]
     assert await collect(alice.get_library_playlists(library_id=book_lib.id_)) == []
 
     # narrator filter, as MA browses "narrator -> books"

@@ -80,12 +80,13 @@ def test_revoked_and_expired_keys_stop_working():
     kid, revoked = auth_module.create_api_key(uid, "r")
     assert client.get("/api/v1/dashboard", headers=_h(revoked)).status_code == 200
     assert auth_module.revoke_api_key(kid, user_id=uid)
-    assert client.get("/api/v1/dashboard", headers=_h(revoked)).status_code == 401
+    # A presented key that is wrong is refused (403), not treated as "not signed in" (401).
+    assert client.get("/api/v1/dashboard", headers=_h(revoked)).status_code == 403
     _, expiring = auth_module.create_api_key(uid, "e", expires_days=1)
     assert client.get("/api/v1/dashboard", headers=_h(expiring)).status_code == 200
     with db.tx() as conn:
         conn.execute("UPDATE api_keys SET expires_at=? WHERE name='e'", (db.now() - 1,))
-    assert client.get("/api/v1/dashboard", headers=_h(expiring)).status_code == 401
+    assert client.get("/api/v1/dashboard", headers=_h(expiring)).status_code == 403
 
 
 def test_only_the_hash_is_stored_and_listing_never_returns_the_secret():

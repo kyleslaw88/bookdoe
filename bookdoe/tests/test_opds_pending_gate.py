@@ -29,7 +29,7 @@ def world(monkeypatch, tmp_path):
         ah = {"X-CSRF-Token": r.json()["csrf"]}
         for name, kind in (("jane", "adult"), ("newbie", "pending")):
             r = admin.post("/api/v1/users", json={"username": name, "password": f"a-very-long-{name}-password", "account_type": kind}, headers=ah)
-            assert r.status_code == 200, r.text
+            assert r.status_code == 201, r.text
         from app.services import migration
         work = migration._find_or_create_stub({"title": "Book", "author": "A", "identifiers": {}})
         aid = helpers.own(work)
@@ -51,7 +51,8 @@ def world(monkeypatch, tmp_path):
 
 
 def _paths(fid):
-    return ["/opds/v1/catalog.xml", "/opds/v2/catalog.json", f"/opds/files/{fid}"]
+    return ["/opds/v1/catalog.xml", "/opds/v2/catalog.json", f"/opds/files/{fid}", "/opds", "/opds/navigation/author",
+            "/opds/publications", "/opds/search?q=book"]
 
 
 def test_pending_session_is_refused_on_every_opds_route(world):

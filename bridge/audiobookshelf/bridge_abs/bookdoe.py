@@ -97,8 +97,9 @@ class Bookdoe:
         except ValueError:
             return {}
 
-    async def proxy(self, request: web.Request, path: str) -> web.StreamResponse:
-        """Stream bookdoe bytes (media, covers) to the caller with the token added here, Range kept."""
+    async def proxy(self, request: web.Request, path: str, extra: dict[str, str] | None = None) -> web.StreamResponse:
+        """Stream bookdoe bytes (media, covers) to the caller with the token added here, Range kept.
+        `extra` headers are set on the answer (a download's Content-Disposition)."""
         if not path.startswith("/"):
             raise web.HTTPNotFound(text='{"error": "not found"}', content_type="application/json")
         headers = dict(self._auth)
@@ -116,6 +117,7 @@ class Bookdoe:
             for h in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "Cache-Control", "ETag"):
                 if h in r.headers:
                     resp.headers[h] = r.headers[h]
+            resp.headers.update(extra or {})
             try:
                 await resp.prepare(request)
                 if request.method != "HEAD":

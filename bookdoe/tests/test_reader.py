@@ -321,7 +321,7 @@ def household(local_mode, tmp_path):
         assert r.status_code == 200, r.text
         r = admin.post("/api/v1/users", json={"username": "junior", "password": "a-very-long-kid-password", "access_scope": "kids"},
                        headers={"X-CSRF-Token": r.json()["csrf"]})
-        assert r.status_code == 200, r.text
+        assert r.status_code == 201, r.text
         kids = _epub_book(tmp_path, title="Kids Book")
         tagging.add_tag(kids[0], tagging.kids_tag_id())
         adult = _epub_book(tmp_path, title="Adult Book")

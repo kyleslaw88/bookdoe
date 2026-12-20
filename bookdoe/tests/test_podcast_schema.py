@@ -39,7 +39,7 @@ def test_migration_applies_to_a_database_at_the_previous_version(monkeypatch):
         assert conn.execute("SELECT 1 FROM migration_steps WHERE version=43").fetchone() is None
         works_before = conn.execute("SELECT COUNT(*) FROM works").fetchone()[0]
     monkeypatch.undo()
-    assert [r["version"] for r in migrations.run_pending_migrations()] == [43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54]
+    assert [r["version"] for r in migrations.run_pending_migrations()] == [43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57]
     with db.session() as conn:
         assert all(migrations._table_exists(conn, t) for t in TABLES)
         assert conn.execute("SELECT COUNT(*) FROM works").fetchone()[0] == works_before > 0

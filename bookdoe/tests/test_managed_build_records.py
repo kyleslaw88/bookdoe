@@ -304,7 +304,7 @@ def test_admin_only_and_csrf_and_kids_see_nothing_new(lib, local_mode):
     with TestClient(app) as admin:
         ah = {"X-CSRF-Token": admin.post("/api/v1/auth/setup", json={"username": "ada", "password": "a-very-long-ada-password"}).json()["csrf"]}
         for name, kind in (("ann", "adult"), ("kid", "kid")):
-            assert admin.post("/api/v1/users", json={"username": name, "password": f"a-very-long-{name}-password", "account_type": kind}, headers=ah).status_code == 200
+            assert admin.post("/api/v1/users", json={"username": name, "password": f"a-very-long-{name}-password", "account_type": kind}, headers=ah).status_code == 201
         assert admin.post("/api/v1/managed-build/plans", json={}).status_code == 403           # no CSRF token
         p = admin.post("/api/v1/managed-build/plans", json={}, headers=ah).json()
         for name in ("ann", "kid"):

@@ -55,7 +55,7 @@ def household(local_mode):
         h = {"X-CSRF-Token": admin_csrf}
         for name, kind in (("jane", "adult"), ("owen", "kid"), ("newbie", "pending")):
             r = admin.post("/api/v1/users", json={"username": name, "password": f"a-very-long-{name}-password", "account_type": kind}, headers=h)
-            assert r.status_code == 200, r.text
+            assert r.status_code == 201, r.text
             assert r.json()["account_type"] == kind
         kids_work = migration._find_or_create_stub({"title": "Kids Book", "author": "Author A", "identifiers": {}})
         helpers.own(kids_work)
@@ -142,7 +142,7 @@ MANAGEMENT_GETS = [
     "/api/v1/naming", "/api/v1/profiles", "/api/v1/system/health", "/api/v1/jobs", "/api/v1/failures", "/api/v1/users",
     "/api/v1/discover?q=x", "/api/v1/search?q=x", "/api/v1/search/federated?q=x", "/api/v1/search-candidates",
     "/api/v1/scan-candidates", "/api/v1/migrations", "/api/v1/settings/devices", "/api/v1/settings/acquisition",
-    "/api/v1/system/backups",
+    "/api/v1/system/backups", "/api/v1/admin/backups",
 ]
 
 

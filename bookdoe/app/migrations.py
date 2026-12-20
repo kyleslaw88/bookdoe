@@ -1801,6 +1801,66 @@ def _validate_works_offer_derived_legacy(conn: sqlite3.Connection) -> None:
         _fail("works.offer_derived_to_legacy_clients missing")
 
 
+# ---- Step 55: notification inbox (P5-30, issue #302) ---------------------------------------------------------------------
+# The base schema once carried a `notifications` table for webhook targets that no code ever read or wrote. The name now
+# belongs to the event inbox (services/notifications.py). An empty legacy table is dropped; one holding rows someone
+# inserted by hand is kept as notification_webhooks rather than deleted.
+@register(55)
+def _migrate_notifications(conn: sqlite3.Connection) -> dict[str, int]:
+    counts = {"tables_created": 0, "legacy_dropped": 0, "legacy_renamed": 0}
+    if _table_exists(conn, "notifications"):
+        if "type" in _columns(conn, "notifications"):
+            return {**counts, "already_applied": 1}
+        if conn.execute("SELECT COUNT(*) FROM notifications").fetchone()[0]:
+            conn.execute("ALTER TABLE notifications RENAME TO notification_webhooks")
+            counts["legacy_renamed"] = 1
+        else:
+            conn.execute("DROP TABLE notifications")
+            counts["legacy_dropped"] = 1
+    conn.execute(
+        "CREATE TABLE notifications ("
+        "id TEXT PRIMARY KEY, "
+        "type TEXT NOT NULL CHECK(type IN ('scan_complete','match_found','maintenance_alert','import_error')), "
+        "severity TEXT NOT NULL CHECK(severity IN ('info','warning','error')), "
+        "title TEXT NOT NULL, "
+        "body TEXT NOT NULL DEFAULT '', "
+        "related_entity_type TEXT, "
+        "related_entity_id TEXT, "
+        "read INTEGER NOT NULL DEFAULT 0, "
+        "created_at REAL NOT NULL)"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_notifications_created ON notifications(created_at)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_notifications_read ON notifications(read,created_at)")
+    counts["tables_created"] = 1
+    return {**counts, "already_applied": 0}
+
+
+@register_validation(55)
+def _validate_notifications(conn: sqlite3.Connection) -> None:
+    if not _table_exists(conn, "notifications"):
+        _fail("notifications missing")
+    missing = {"id", "type", "severity", "title", "body", "related_entity_type", "related_entity_id", "read", "created_at"} - _columns(conn, "notifications")
+    if missing:
+        _fail(f"notifications is missing columns {sorted(missing)}")
+
+
+# ---- Step 57: deactivated accounts (issue #443) ----------------------------------------------------------------------------
+# An administrator can switch an account off without deleting it: its progress, preferences and keys stay, but no
+# credential of it (session, API key, device, password) authenticates while disabled_at is set. NULL means active.
+@register(57)
+def _migrate_users_disabled_at(conn: sqlite3.Connection) -> dict[str, int]:
+    if "disabled_at" in _columns(conn, "users"):
+        return {"columns_added": 0, "already_applied": 1}
+    conn.execute("ALTER TABLE users ADD COLUMN disabled_at REAL")
+    return {"columns_added": 1, "already_applied": 0}
+
+
+@register_validation(57)
+def _validate_users_disabled_at(conn: sqlite3.Connection) -> None:
+    if "disabled_at" not in _columns(conn, "users"):
+        _fail("users.disabled_at missing")
+
+
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------

@@ -9,7 +9,7 @@ client = TestClient(app)
 
 def test_create_list_and_delete_a_user():
     r = client.post("/api/v1/users", json={"username": "kiddo", "password": "a-long-enough-password", "access_scope": "kids"})
-    assert r.status_code == 200, r.text
+    assert r.status_code == 201, r.text
     uid = r.json()["id"]
     assert r.json()["access_scope"] == "kids"
     assert r.json()["is_admin"] is False

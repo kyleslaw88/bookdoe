@@ -538,18 +538,6 @@ CREATE TABLE IF NOT EXISTS job_runs (
   error TEXT,
   result_json TEXT NOT NULL DEFAULT '{}'
 );
-
-CREATE TABLE IF NOT EXISTS notifications (
-  id TEXT PRIMARY KEY,
-  name TEXT NOT NULL,
-  kind TEXT NOT NULL CHECK(kind IN ('webhook', 'generic')),
-  url TEXT NOT NULL,
-  secret_enc TEXT,
-  events_json TEXT NOT NULL DEFAULT '["*"]',
-  enabled INTEGER NOT NULL DEFAULT 1,
-  created_at REAL NOT NULL,
-  updated_at REAL NOT NULL
-);
 """
 
 EXTRA_SCHEMA = r"""

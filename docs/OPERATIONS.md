@@ -233,6 +233,12 @@ Env override: `BOOKDOE_ACQUISITION_ENABLED` wins over the stored setting in both
 
 A change takes effect after a restart: restart the container after editing the env var or the stored setting (`docker compose restart bookdoe`).
 
+## Audiobookshelf player apps (compat API)
+
+Apps such as Plappa, the official Audiobookshelf app and ShelfPlayer can connect to bookdoe as though it were an Audiobookshelf server (issue #211). The feature is off by default. To turn it on, go to Management > Settings > Player apps (administrators), or set `BOOKDOE_COMPAT_ABS` (the issue's pre-rename name is accepted as well, see docs/UPGRADING.md). If the env var is set, it decides, and the toggle is read-only. It is read the same way as the acquisition flag: `1`/`true`/`yes`/`on` turns it on and `0`/`false`/`no`/`off` turns it off. The toggle takes effect on the next request, with no restart.
+
+In the app, enter `<BOOKDOE_PUBLIC_URL>/compat/abs` as the server address. A local account signs in with its user name and password. An OIDC account signs in with its user name and an API key as the password; create the key under Settings > API keys (read-only is enough). The same tab lists the apps that are signed in and lets you revoke them. For now the API covers sign-in only. Libraries, streaming and progress come with #212-#214. Security notes are in docs/SECURITY.md, "Audiobookshelf-compatible API".
+
 ## Deploy
 
 `sh scripts/deploy.sh` on a server checkout: refuses on a dirty tree, fast-forwards
@@ -294,6 +300,19 @@ The bridge that lets Music Assistant play bookdoe (`bridge/audiobookshelf/`, use
 
 bookdoe writes verified backups under `/config/backups` by default. The default retention is 14 backups and is configurable with `BOOKDOE_BACKUP_RETENTION`.
 
+The database runs in WAL mode, so a backup is an online snapshot (SQLite's backup API) taken without stopping bookdoe or locking writers. Admin API:
+
+- `POST /api/v1/admin/backup` takes a snapshot now and returns it as a download (`X-Backup-Sha256` header carries its checksum). It is also kept in the backups directory and counts against the retention.
+- `GET /api/v1/admin/backups` lists the newest backups with `created_at` and `size_bytes`; how many is set by `BOOKDOE_BACKUP_HISTORY` (default 5).
+- `POST /api/v1/admin/restore` replaces the live database with the uploaded one, without a restart. Ask for a confirmation token first with `POST /api/v1/admin/restore/token` (valid 10 minutes, bound to your account) and send it as `X-Restore-Token`; the body is the raw `.db` file. The upload must pass `PRAGMA integrity_check` and carry bookdoe's tables, otherwise it is refused with 400 and nothing changes. The live database is saved as `prerestore-<stamp>.db` first, and an older-schema backup is migrated to the current schema.
+
+```sh
+TOKEN=$(curl -s -X POST -H "Authorization: Bearer $KEY" $URL/api/v1/admin/restore/token | jq -r .token)
+curl -X POST -H "Authorization: Bearer $KEY" -H "X-Restore-Token: $TOKEN" --data-binary @bookdoe-<stamp>.db $URL/api/v1/admin/restore
+```
+
+To restore with bookdoe stopped instead (for example when it no longer starts):
+
 The easy way is the script, run from the compose checkout on the server:
 
 ```sh
@@ -322,6 +341,18 @@ sh scripts/restore.sh $BOOKDOE_CONFIG_DIR/backups/premigrate-<stamp>.db --yes
 ```
 
 Roll the code back to the matching commit first, then restore. Anything written after the migration is lost.
+
+### Portable metadata export and import
+
+A database backup only restores into bookdoe at the same schema. To move a library to another server, or to share one collection, export its metadata as JSON (admin only):
+
+```sh
+curl -H "Authorization: Bearer $KEY" "$URL/api/v1/admin/export" -o library.json                    # whole library
+curl -H "Authorization: Bearer $KEY" "$URL/api/v1/admin/export?collection=Favourites" -o fav.json  # one collection (tag id or name); or ?work_id=<id>&work_id=<id>
+curl -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' --data-binary @library.json "$URL/api/v1/admin/import?mode=dry_run"
+```
+
+The document is `{"schema_version": 1, "exported_at": ..., "scope": ..., "library": {<table>: [rows]}}`: works, contributors, editions, identifiers, series, tags, media assets and file records, scan runs and candidates and, in a full export, the non-secret settings and per-user preferences (matched by username on import). Secret settings, accounts and API keys are never exported. Import `mode` is `merge` (default: records that already exist, by id or by metadata id / tag name / file path, are skipped and the imported children attach to the local record), `replace` (deletes the exported tables' rows first, keeping the system `kids` tag; cascades remove reading state and grants of those works) or `dry_run` (the merge report, nothing written). An unsupported `schema_version`, a malformed file or a record that references one missing from both the file and the database (an orphan) is refused with 400 and the list of errors; a dry run returns the same errors with `valid: false`. Profiles and root folders are not exported: an asset keeps its reference only when the target server has the same id.
 
 ### OpenReads backup
 

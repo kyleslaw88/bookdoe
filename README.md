@@ -19,8 +19,8 @@ containers from one Compose file.
 - Accounts: local, API keys, native OIDC (Authentik, Keycloak, Authelia and similar)
   or trusted reverse-proxy headers. Adult and kid account types, per-kid content
   grants, a request and approval workflow.
-- Devices: a versioned Player API with revocable device tokens, OPDS 1.x and 2.0
-  catalogues, send-to-Kindle, Kobo kepub.
+- Devices: a versioned Player API with revocable device tokens, OPDS 1.2 (browse by
+  author, series, tag and recent, search; at `/opds`) and 2.0 catalogues, send-to-Kindle, Kobo kepub.
 - Operations: scheduled jobs, health probes, online SQLite backups with integrity
   checks, one-time read-only migration from two Readarr instances.
 - Native **iOS** (`ios/`) and **Android** (`android/`) apps that also speak Jellyfin
@@ -120,7 +120,7 @@ vulnerabilities.
 - [Install](docs/INSTALL.md), [Unraid](docs/UNRAID.md), [Synology](docs/SYNOLOGY.md), [Operations](docs/OPERATIONS.md), [Secrets](docs/SECRETS.md)
 - [Architecture](docs/ARCHITECTURE.md), [Domain model](docs/DOMAIN_MODEL.md), [Security model](docs/SECURITY.md)
 - [Metadata and OpenReads](docs/METADATA.md), [Optional integrations](docs/INTEGRATIONS.md), [Readarr migration](docs/MIGRATION.md)
-- [Management, Player, accounts](docs/PLAYER_MANAGEMENT.md), [Player API](docs/PLAYER_API.md), [Compatible players research](docs/COMPAT_PLAYERS.md)
+- [Management, Player, accounts](docs/PLAYER_MANAGEMENT.md), [Player API](docs/PLAYER_API.md), [Compatible players research](docs/COMPAT_PLAYERS.md), [Audiobookshelf-compatible libraries and items](docs/COMPAT_ABS.md)
 - [iOS app](docs/IOS_APP.md), [iOS build and TestFlight](docs/IOS_BUILD.md)
 - [Android app](docs/ANDROID_APP.md), [Android build and Play](docs/ANDROID_BUILD.md)
 - [Testing and deploying the mobile apps](docs/MOBILE_TESTING_AND_DEPLOYMENT.md)

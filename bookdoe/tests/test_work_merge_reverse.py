@@ -291,7 +291,7 @@ def test_merge_history_and_reverse_are_admin_only_with_csrf(tmp_path, local_mode
         csrf = {"X-CSRF-Token": r.json()["csrf"]}
         d = _populate(tmp_path)
         mid = admin.post("/api/v1/works/merge", json={"canonical": d["a"], "sources": [d["b"]], "resolutions": {"confirm_dissimilar": True}}, headers=csrf).json()["merge_id"]
-        assert admin.post("/api/v1/users", json={"username": "jane", "password": "a-very-long-jane-password", "account_type": "adult"}, headers=csrf).status_code == 200
+        assert admin.post("/api/v1/users", json={"username": "jane", "password": "a-very-long-jane-password", "account_type": "adult"}, headers=csrf).status_code == 201
         jane = adult.post("/api/v1/auth/login", json={"username": "jane", "password": "a-very-long-jane-password"})
         jcsrf = {"X-CSRF-Token": jane.json()["csrf"]}
         for client, headers, want in ((anon, {}, 401), (adult, jcsrf, 403)):

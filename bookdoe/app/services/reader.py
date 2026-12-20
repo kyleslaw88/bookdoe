@@ -99,6 +99,20 @@ def chapters_for_file(path: Path) -> list[dict[str, Any]]:
     return chapters
 
 
+def stored_chapters(f: dict[str, Any]) -> list[dict[str, Any]]:
+    """The chapters the scan stored in embedded_json (scanner._ffprobe), in the shape chapters_for_file
+    returns; used when the file cannot be probed now (no ffprobe on this host)."""
+    out = []
+    for i, ch in enumerate((db.json_load(f.get("embedded_json"), {}) or {}).get("chapters") or []):
+        try:
+            start = float(ch["start"])
+            end = float(ch.get("end") if ch.get("end") is not None else start)
+        except (KeyError, TypeError, ValueError):
+            continue
+        out.append({"index": i, "title": str(ch.get("title") or "").strip() or f"Chapter {i + 1}", "start": start, "end": end})
+    return out
+
+
 def _track_title(f: dict[str, Any], index: int, total: int, raw_names: bool = True) -> str:
     embedded = db.json_load(f.get("embedded_json"), {}) or {}
     if embedded.get("title") and total > 1:
@@ -160,7 +174,7 @@ def manifest(work_id: str, asset_id: str, user: dict[str, Any]) -> dict[str, Any
         })
     chapters: list[dict[str, Any]] = []
     if asset["kind"] == "audiobook" and len(tracks) == 1:
-        chapters = chapters_for_file(devices.resolve_library_file(tracks[0]["path"]))
+        chapters = chapters_for_file(devices.resolve_library_file(tracks[0]["path"])) or stored_chapters(tracks[0])
     return {
         "work_id": work_id,
         "title": work["title"],
@@ -177,6 +191,14 @@ def manifest(work_id: str, asset_id: str, user: dict[str, Any]) -> dict[str, Any
 # of the book (0.10 = 10%) without an explicit seek.
 REGRESSION_GUARD = 0.10
 PROGRESS_COLUMNS = "file_id,position,location,percent,updated_at,device_id,client_updated_at,duration"
+# A position at or past this share of the book is finished (the same line /continue drops it at).
+FINISHED_PERCENT = 0.995
+
+
+def is_finished(percent: float | None) -> bool:
+    return percent is not None and percent >= FINISHED_PERCENT
+
+
 # A client clock this far ahead of the server is wrong, not early; clamping keeps one
 # bad device from parking a timestamp in 2099 that every honest update then loses to.
 class AssetNotFound(ValueError):
@@ -237,7 +259,10 @@ def set_progress(work_id: str, asset_id: str, user_id: str, *, file_id: str | No
     moved on) and the stored state is returned with ``applied: false`` so the device
     can adopt it. Updates without a client timestamp (the web shells before this
     field existed, older API clients) are applied as before. Re-sending the same
-    update is harmless. Timestamps ahead of the server clock are clamped.
+    update is harmless. Timestamps ahead of the server clock are clamped. A finished
+    position (``FINISHED_PERCENT``) is never cleared by an older update: when the finish
+    itself carried no client timestamp, its server receipt time is what an unfinished
+    update must be newer than (refused with ``applied: false``, ``finished: true``).
 
     Regression guard: an audiobook write from a different device that moves the overall
     ``percent`` back by more than ``REGRESSION_GUARD`` is refused (``applied: false``,
@@ -272,6 +297,14 @@ def set_progress(work_id: str, asset_id: str, user_id: str, *, file_id: str | No
                 and client_updated_at <= existing["client_updated_at"]:
             stale = dict(existing)
             stale.update({"asset_id": asset_id, "applied": False})
+            return stale
+        if existing is not None and client_updated_at is not None and existing["client_updated_at"] is None \
+                and is_finished(existing["percent"]) and not is_finished(pct) \
+                and client_updated_at < existing["updated_at"]:
+            # A finish saved without a client timestamp is dated by its receipt: an update the
+            # device made before that moment (an offline queue) must not un-finish the book.
+            stale = dict(existing)
+            stale.update({"asset_id": asset_id, "applied": False, "finished": True})
             return stale
         # The first position saved on a work is the moment the person started it; the
         # read state follows (see _auto_start_reading). Checked before the upsert so

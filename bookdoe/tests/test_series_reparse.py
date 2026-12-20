@@ -344,7 +344,7 @@ def household(monkeypatch):
         h = {"X-CSRF-Token": r.json()["csrf"]}
         clients = {}
         for name, kind in (("jane", "adult"), ("owen", "kid")):
-            assert admin.post("/api/v1/users", json={"username": name, "password": f"a-very-long-{name}-password", "account_type": kind}, headers=h).status_code == 200
+            assert admin.post("/api/v1/users", json={"username": name, "password": f"a-very-long-{name}-password", "account_type": kind}, headers=h).status_code == 201
             c = TestClient(main.app)
             lr = c.post("/api/v1/auth/login", json={"username": name, "password": f"a-very-long-{name}-password"})
             clients[name] = (c, {"X-CSRF-Token": lr.json()["csrf"]})

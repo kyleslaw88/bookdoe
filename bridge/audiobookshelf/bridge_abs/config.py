@@ -21,6 +21,7 @@ class UserConfig:
     bookdoe_token: str = field(repr=False)
     separate_items: bool = False  # per-user item ids and a per-user title prefix (see README)
     title_prefix: str = ""
+    show_uncertain_series: bool = False  # like bookdoe's "Show uncertain series" switch; hidden by default
 
 
 @dataclass(frozen=True)
@@ -51,6 +52,10 @@ def _secret(env: dict[str, str], name: str) -> str:
     return env.get(name, "").strip()
 
 
+def _flag(env: dict[str, str], name: str) -> bool:
+    return env.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def _key(name: str) -> str:
     return re.sub(r"[^A-Z0-9]", "_", name.upper())
 
@@ -70,8 +75,9 @@ def load(env: dict[str, str] | None = None) -> Config:
         k = f"BRIDGE_USER_{_key(name)}"
         user = UserConfig(name=name, password=_secret(env, f"{k}_PASSWORD"), api_key=_secret(env, f"{k}_API_KEY"),
                           bookdoe_token=_secret(env, f"{k}_BOOKDOE_TOKEN"),
-                          separate_items=env.get(f"{k}_SEPARATE_ITEMS", "").strip().lower() in ("1", "true", "yes", "on"),
-                          title_prefix=env.get(f"{k}_TITLE_PREFIX", f"{name[:1].upper()}{name[1:]}: "))
+                          separate_items=_flag(env, f"{k}_SEPARATE_ITEMS"),
+                          title_prefix=env.get(f"{k}_TITLE_PREFIX", f"{name[:1].upper()}{name[1:]}: "),
+                          show_uncertain_series=_flag(env, f"{k}_SHOW_UNCERTAIN_SERIES"))
         if not user.bookdoe_token:
             raise ConfigError(f"{k}_BOOKDOE_TOKEN (or {k}_BOOKDOE_TOKEN_FILE) is not set")
         if not user.password and not user.api_key:

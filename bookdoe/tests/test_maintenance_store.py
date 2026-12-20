@@ -229,7 +229,7 @@ def household(monkeypatch):
         csrf = r.json()["csrf"]
         r = admin.post("/api/v1/users", json={"username": "junior", "password": "a-very-long-kid-password", "access_scope": "kids"},
                        headers={"X-CSRF-Token": csrf})
-        assert r.status_code == 200, r.text
+        assert r.status_code == 201, r.text
         with TestClient(app) as kid:
             r = kid.post("/api/v1/auth/login", json={"username": "junior", "password": "a-very-long-kid-password"})
             assert r.status_code == 200, r.text

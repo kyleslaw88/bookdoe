@@ -185,8 +185,13 @@ extension URL {
     }
 
     /// Resolve a server-relative URL ("/public/session/...") against the base.
+    /// Absolute URLs are only accepted with an http or https scheme, so a server
+    /// cannot point the app at file://, ftp:// or other schemes.
     public func resolving(_ relative: String) -> URL? {
-        if let abs = URL(string: relative), abs.scheme != nil { return abs }
+        if let abs = URL(string: relative), let scheme = abs.scheme {
+            guard ["http", "https"].contains(scheme.lowercased()) else { return nil }
+            return abs
+        }
         return appending(path: relative)
     }
 }

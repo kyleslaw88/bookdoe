@@ -362,7 +362,7 @@ def test_duplicate_endpoints_are_admin_only_and_writes_need_csrf(local_mode):
     with TestClient(app) as anon, TestClient(app) as admin, TestClient(app) as adult:
         r = admin.post("/api/v1/auth/setup", json={"username": "ada", "password": "a-very-long-admin-password"})
         csrf = {"X-CSRF-Token": r.json()["csrf"]}
-        assert admin.post("/api/v1/users", json={"username": "jane", "password": "a-very-long-jane-password", "account_type": "adult"}, headers=csrf).status_code == 200
+        assert admin.post("/api/v1/users", json={"username": "jane", "password": "a-very-long-jane-password", "account_type": "adult"}, headers=csrf).status_code == 201
         jane = adult.post("/api/v1/auth/login", json={"username": "jane", "password": "a-very-long-jane-password"})
         jcsrf = {"X-CSRF-Token": jane.json()["csrf"]}
         reads = ["/api/v1/admin/duplicates", "/api/v1/admin/duplicates/status", "/api/v1/admin/duplicates/batches"]

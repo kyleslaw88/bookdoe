@@ -129,12 +129,12 @@ bookdoe one, and this flow needs no change in Authentik. It is documented in
 | GET | `/kindle` | any (no device) | Send-to-Kindle status: configured, sender address to approve, own Kindle email, formats, limit |
 | PUT | `/kindle` | any (no device) | set or clear own Kindle email (validated, audited) |
 | GET | `/kindle/{work}` | any (no device) | sendable files of a visible work, best first |
-| POST | `/kindle/send/{work}` | any (no device) | email the best (or named) file to own Kindle; 10 per 10 min per account |
+| POST | `/kindle/send/{work}` | any (no device) | email the work's EPUB (else PDF) to own Kindle; no recipient in the body; 10 per hour per account |
 | GET | `/library` | any | compact catalogue: `q`, `kind`, `author_id`, `series_id`, `updated_since`, `sort=title\|added\|updated`, paging |
 | GET | `/library/{work}` | any | one work with description, progress, favorite |
 | GET | `/library/{work}/cover` | any | cover art, `size` |
 | GET | `/authors` | any | authors with visible, available books |
-| GET | `/series` | any | series with visible, available books |
+| GET | `/series` | any | series with visible, available books; uncertain series (one book whose only series evidence is uncertain or rejected) only with `include_uncertain=true`; each item has `uncertain` |
 | GET | `/ebook/{work}/{asset}` | any | ebook manifest: `download_url`, format, size, position |
 | GET | `/audio/{work}/{asset}` | any | audio manifest: ordered tracks with stream URLs, chapters, duration, position |
 | GET | `/continue` | any | in-progress items, newest first (`kind` = `ebook`, `audiobook` or `podcast`). In-progress podcast episodes are interleaved with books in the unfiltered feed and in `kind=audiobook` (the listening shelf); `kind=podcast` returns episodes only; `kind=ebook` never includes episodes. Episode items carry `kind: "podcast"`, `episode_id`, `show_id`, `show_title`, `title`, `season_number`, `is_extras`, `duration_seconds`, `position_seconds`, `updated_at` (no `work_id`). |
@@ -232,13 +232,20 @@ An administrator can have bookdoe make an M4B from an audiobook's MP3s or an EPU
 
 Delivery of a book already on the account's shelf to that account's own Kindle
 address (`users.kindle_email`, set by the person in Player Settings or by an
-administrator). The server chooses the file: EPUB first, then AZW3, MOBI, AZW, PDF,
-DOCX, DOC, TXT (the formats Kindle's personal-document mail accepts). Visibility is
+administrator). The request carries the work id only (an optional `asset_id` picks one of
+its files); the recipient is always the saved address, and a body with any other field
+is refused with 422. The server sends the EPUB, or the PDF when there is no EPUB, as an
+attachment with its own MIME type (`application/epub+zip`, `application/pdf`); nothing is
+converted, so a work with neither gets 400 "This book has no EPUB or PDF to send to a
+Kindle". A file over `BOOKDOE_KINDLE_MAX_ATTACHMENT_MB` (default 50) is refused with 400
+before the relay is contacted. Visibility is
 the same predicate as everything else (a kid cannot send a book off its shelf by
-guessing an id: 404). Not configured server-side, no address on file, or no sendable
-file: 400 with a plain message. Over the limit: 429 with `Retry-After`. The mail server
-refusing: 424 with the relay's reason in `detail` (never a 5xx, which Cloudflare replaces with its own page). Every send is a History event (`device.sent`: user, work, file, address;
-never the body). The Kindle must list the sender address (`sender_address` from
+guessing an id: 404). Not configured server-side or no address on file: 400 with a
+plain message. Over the limit (`BOOKDOE_KINDLE_SENDS_PER_HOUR` per account per hour,
+default 10, shared with `POST /api/v1/library/{work}/send/kindle`): 429 with `Retry-After`. The mail server
+failing or refusing: 424 with the relay's reason in `detail` (never a 5xx, which Cloudflare replaces with its own page). Every send attempt
+writes one History event `kindle.send` (user, work, outcome `sent` / `failed` / `rejected`,
+time, file name, the address masked as `j***@kindle.com`; never the book or the mail body). The Kindle must list the sender address (`sender_address` from
 `GET /kindle`) among its approved personal-document senders.
 
 ## Sync
@@ -259,6 +266,13 @@ state (location, position, file, device, timestamp) so the device adopts it. Equ
 timestamps lose (a retry is a no-op). Client timestamps more than 300 s ahead of the
 server are clamped. Being the last HTTP request to arrive therefore never wins on its
 own. The stored `updated_at` is the server's receipt time and is what `since` compares.
+
+A finished flag is never cleared by an older update. A position at 99.5 % or more is
+finished. An update that is not finished and whose `client_updated_at` is older than
+the finish is stale, even when the finish was saved without a client timestamp (the
+web, an older client): then the finish's receipt time (`updated_at`) is the one to beat.
+The answer is `applied: false`, `finished: true` with the stored state. A newer update
+(re-listening from the start) is applied: the latest update wins.
 
 Regression guard (audiobooks): a write from a different `device_id` whose `percent` is
 more than 10 points behind the stored one is not applied (`applied: false`,

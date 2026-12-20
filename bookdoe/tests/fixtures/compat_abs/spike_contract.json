@@ -1,0 +1,63 @@
+{
+  "_source": "docs/COMPAT_PLAYERS.md (spike #210, 2026-10-08). Each exchange is a request a named client sends and the response fields that client reads, as the spike recorded them (mark and row quoted in 'spike'). The spike ran no ABS capture of its own: these are its client-src rows and third-party captures, not a live ABS trace. Placeholders: {username} {password} {access} {refresh}.",
+  "exchanges": [
+    {
+      "name": "shelfplayer_ping",
+      "spike": "2.5 row 1, capture (ShelfPlayer #456): GET /ping",
+      "method": "GET", "path": "/ping", "headers": {}, "body": null,
+      "status": 200, "fields": ["success"]
+    },
+    {
+      "name": "abs_app_status_probe",
+      "spike": "2.2 row 1, client-src (ServerConnectForm.vue line 618): GET /status; reads serverVersion, isInit, authMethods, authFormData",
+      "method": "GET", "path": "/status", "headers": {}, "body": null,
+      "status": 200, "fields": ["serverVersion", "isInit", "authMethods", "authFormData"]
+    },
+    {
+      "name": "plappa_status_probe",
+      "spike": "2.3 row 1, capture (plappa#211): GET /status must decode as a status response, not HTML",
+      "method": "GET", "path": "/status", "headers": {}, "body": null,
+      "status": 200, "content_type": "application/json", "fields": ["serverVersion"]
+    },
+    {
+      "name": "abs_app_login",
+      "spike": "2.2 row 2, client-src (ServerConnectForm.vue line 642): POST /login, header x-return-tokens: true, body {username, password}; reads user.{id, username, token or accessToken, refreshToken, mediaProgress[], permissions}, userDefaultLibraryId, serverSettings",
+      "method": "POST", "path": "/login", "headers": {"x-return-tokens": "true"},
+      "body": {"username": "{username}", "password": "{password}"},
+      "status": 200,
+      "fields": ["user.id", "user.username", "user.token", "user.accessToken", "user.refreshToken", "user.mediaProgress", "user.permissions", "userDefaultLibraryId", "serverSettings"]
+    },
+    {
+      "name": "abs_app_authorize",
+      "spike": "2.2 row 3, client-src (ApiHandler.kt line 716): POST /api/authorize with Bearer; reads user.mediaProgress[]",
+      "method": "POST", "path": "/api/authorize", "headers": {"Authorization": "Bearer {access}"}, "body": null,
+      "status": 200, "fields": ["user.id", "user.mediaProgress"]
+    },
+    {
+      "name": "shelfplayer_authorize",
+      "spike": "2.5 row 3, capture (ShelfPlayer #456): POST /api/authorize with Bearer",
+      "method": "POST", "path": "/api/authorize", "headers": {"Authorization": "Bearer {access}"}, "body": null,
+      "status": 200, "fields": ["user.id", "user.username"]
+    },
+    {
+      "name": "plappa_refresh",
+      "spike": "2.3 row 3, capture (plappa#491): POST /auth/refresh X-Refresh-Token: <REDACTED> -> 200; 2.2 row 4 reads user.accessToken, user.refreshToken",
+      "method": "POST", "path": "/auth/refresh", "headers": {"X-Refresh-Token": "{refresh}"}, "body": null,
+      "status": 200, "fields": ["user.accessToken", "user.refreshToken"]
+    },
+    {
+      "name": "abs_app_logout",
+      "spike": "2.2 row 16, client-src (store/user.js line 158): POST /logout with header x-refresh-token -> 200",
+      "method": "POST", "path": "/logout", "headers": {"x-refresh-token": "{refresh}"}, "body": null,
+      "status": 200, "fields": []
+    }
+  ],
+  "unauthenticated": [
+    {"name": "authorize_without_token", "spike": "2.2 row 3", "method": "POST", "path": "/api/authorize", "headers": {}, "status": 401},
+    {"name": "authorize_with_garbage_token", "spike": "2.2 row 3", "method": "POST", "path": "/api/authorize", "headers": {"Authorization": "Bearer not-a-token"}, "status": 401},
+    {"name": "refresh_without_token", "spike": "2.3 row 3", "method": "POST", "path": "/auth/refresh", "headers": {}, "status": 401},
+    {"name": "libraries_without_token", "spike": "2.2 row 5 (route arrives with #212)", "method": "GET", "path": "/api/libraries", "headers": {}, "status": 404},
+    {"name": "item_file_without_token", "spike": "2.3 row 5 (route arrives with #213)", "method": "GET", "path": "/api/items/x/file/y", "headers": {}, "status": 404},
+    {"name": "public_track_without_token", "spike": "2.2 row 11 (route arrives with #213)", "method": "GET", "path": "/public/session/x/track/1", "headers": {}, "status": 404}
+  ]
+}

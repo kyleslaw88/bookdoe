@@ -90,7 +90,7 @@ def test_send_to_kindle_sends_the_file_as_an_attachment(tmp_path, monkeypatch):
     assert sent["to"] == "kid@kindle.com"
     assert sent["attachment"] == b"the actual epub bytes"
     history = db.one("SELECT event_type FROM history WHERE work_id=? ORDER BY created_at DESC LIMIT 1", (work_id,))
-    assert history["event_type"] == "device.sent"
+    assert history["event_type"] == "kindle.send"
 
 
 def test_send_to_kindle_requires_a_file_on_disk(tmp_path):

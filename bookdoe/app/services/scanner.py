@@ -14,7 +14,7 @@ from typing import Any
 
 from .. import db
 from ..config import settings
-from . import derived, managedbuild, metadata, tracks
+from . import derived, managedbuild, metadata, notifications, tracks
 from . import paths as path_guard
 from . import pathevidence
 
@@ -374,8 +374,10 @@ def _scan_podcast_root(root: dict[str, Any]) -> dict[str, Any]:
     res = podcastscan.scan_podcasts(root["path"])
     with db.tx() as conn:
         conn.execute("UPDATE root_folders SET last_scan_at=? WHERE id=?", (db.now(), root["id"]))
-    return {"library_type": "podcasts", "shows": res.shows, "episodes_added": res.episodes_added,
-            "episodes_updated": res.episodes_updated, "skipped": len(res.skipped)}
+    result = {"library_type": "podcasts", "shows": res.shows, "episodes_added": res.episodes_added,
+              "episodes_updated": res.episodes_updated, "skipped": len(res.skipped)}
+    notifications.scan_complete(root, result)
+    return result
 
 
 def scan_root(root_id: str, *, auto_adopt_exact: bool = True) -> dict[str, Any]:
@@ -426,7 +428,8 @@ def scan_root(root_id: str, *, auto_adopt_exact: bool = True) -> dict[str, Any]:
                     ),
                 )
             if auto_adopt_exact and root["management_mode"] in ("adopt", "managed") and status == "matched" and match.get("work_id"):
-                adopt_candidate(candidate_id)
+                # The scan_complete notification counts these; one notification per file would flood the inbox.
+                adopt_candidate(candidate_id, notify=False)
         except Exception as exc:
             log.exception("scan failed for %s", path)
             counts["errors"] += 1
@@ -436,6 +439,7 @@ def scan_root(root_id: str, *, auto_adopt_exact: bool = True) -> dict[str, Any]:
             (db.now(), counts["files_seen"], counts["matched"], counts["ambiguous"], counts["unmatched"], counts["errors"], db.json_dump(counts), run_id),
         )
         conn.execute("UPDATE root_folders SET last_scan_at=? WHERE id=?", (db.now(), root_id))
+    notifications.scan_complete(root, counts, run_id=run_id)
     return {"run_id": run_id, **counts}
 
 
@@ -499,7 +503,7 @@ def match_detected(detected: dict[str, Any]) -> dict[str, Any]:
     return {"status": "unmatched", "confidence": 0, "reasons": ["insufficient matching evidence"]}
 
 
-def adopt_candidate(candidate_id: str, *, work_id: str | None = None, edition_id: str | None = None) -> str:
+def adopt_candidate(candidate_id: str, *, work_id: str | None = None, edition_id: str | None = None, notify: bool = True) -> str:
     c = db.one("SELECT * FROM scan_candidates WHERE id=?", (candidate_id,))
     if not c:
         raise ValueError("Candidate not found")
@@ -555,6 +559,9 @@ def adopt_candidate(candidate_id: str, *, work_id: str | None = None, edition_id
             tracks.assign_part_numbers(conn, asset_id)    # chapter order from the track tags, once every file has one
     derived.remove_generated_files(superseded)
     db.add_history("library.adopted", f"Adopted {Path(c['path']).name} in place", work_id=work_id, asset_id=asset_id, data={"path": c["path"]})
+    if notify:
+        notifications.match_found(work_id, edition_id=edition_id, source="Scan candidate adopted",
+                                  detail=f"File: {Path(c['path']).name} ({kind}, {fmt})")
     return asset_id
 
 

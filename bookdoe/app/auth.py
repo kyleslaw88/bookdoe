@@ -143,7 +143,7 @@ def opds_basic_login(request: Request, username: str, password: str) -> dict[str
         row = db.one("SELECT * FROM users WHERE id=?", (hit[1],))
         # Re-read per hit: a deleted user or a password change/demotion (session_version
         # bump) must take effect immediately, not after the TTL.
-        if row and row.get("session_version", 1) == hit[2]:
+        if row and row.get("session_version", 1) == hit[2] and not is_disabled(row):
             return row
     _opds_cache.pop(key, None)
     throttle_check(request, username)
@@ -253,7 +253,7 @@ def login_local(username: str, password: str) -> dict[str, Any] | None:
     global _DUMMY_HASH
     row = db.one("SELECT * FROM users WHERE username=? AND auth_source='local'", (username,))
     stored = row.get("password_hash") if row else None
-    if not stored:
+    if not stored or is_disabled(row):
         # Unknown user (or no local password): burn the same argon2 work so response
         # time does not reveal which usernames exist.
         if _DUMMY_HASH is None:
@@ -376,7 +376,19 @@ def clear_session(response: Response) -> None:
     response.delete_cookie(SESSION_COOKIE, path="/")
 
 
+def is_disabled(user: dict[str, Any] | None) -> bool:
+    """An administrator deactivated this account; none of its credentials authenticate."""
+    return bool(user and user.get("disabled_at"))
+
+
 def current_user(request: Request) -> dict[str, Any] | None:
+    user = _resolve_user(request)
+    # Keys and paired devices of a deactivated account are already refused by their
+    # lookups; this catches the rest (sessions, trusted browsers, proxy sign-in).
+    return None if is_disabled(user) else user
+
+
+def _resolve_user(request: Request) -> dict[str, Any] | None:
     if settings.auth_mode == "none":
         return {"id": "anonymous", "username": "anonymous", "email": None, "is_admin": True, "access_scope": "full", "auth_source": "none", "_auth_method": "none"}
     # API keys and device tokens work in every auth mode.
@@ -391,6 +403,8 @@ def current_user(request: Request) -> dict[str, Any] | None:
                 request.scope["alx_key_expires_at"] = row.get("key_expires_at")
                 request.scope["alx_key_id"] = row.get("key_id")
                 return row
+            # A key was presented and is wrong (unknown, revoked or expired): 403, not "please sign in".
+            request.scope["alx_bad_api_key"] = True
         if token.startswith(DEVICE_TOKEN_PREFIX):
             row = user_for_device_token(token)
             if row:
@@ -448,6 +462,8 @@ def require_signed_in(request: Request) -> dict[str, Any]:
     identity probe use this; everything with content behind it uses require_user."""
     user = current_user(request)
     if not user:
+        if request.scope.get("alx_bad_api_key"):
+            raise HTTPException(status_code=403, detail="Invalid API key")
         raise HTTPException(status_code=401, detail="Authentication required")
     return user
 
@@ -579,13 +595,13 @@ def key_level(scopes: list[str] | None) -> int:
 
 
 def user_for_api_key(token: str) -> dict[str, Any] | None:
-    """Resolve a raw key to its owner, or None if unknown, revoked or expired."""
+    """Resolve a raw key to its owner, or None if unknown, revoked, expired or its owner is deactivated."""
     key_hash = hashlib.sha256(token.encode()).hexdigest()
     t = db.now()
     row = db.one(
         """SELECT u.*,k.id key_id,k.scopes_json,k.expires_at key_expires_at,k.last_used_at key_last_used FROM api_keys k
            JOIN users u ON u.id=k.user_id
-           WHERE k.key_hash=? AND k.revoked_at IS NULL AND (k.expires_at IS NULL OR k.expires_at>?)""",
+           WHERE k.key_hash=? AND k.revoked_at IS NULL AND (k.expires_at IS NULL OR k.expires_at>?) AND u.disabled_at IS NULL""",
         (key_hash, t),
     )
     if not row:
@@ -694,7 +710,8 @@ def user_for_device_token(token: str) -> dict[str, Any] | None:
     row = db.one(
         """SELECT u.*, d.id device_id, d.name device_name, d.last_seen_at device_seen FROM devices d
            JOIN users u ON u.id=d.user_id
-           WHERE d.token_hash=? AND d.kind='paired' AND d.revoked_at IS NULL AND (d.expires_at IS NULL OR d.expires_at>?)""",
+           WHERE d.token_hash=? AND d.kind='paired' AND d.revoked_at IS NULL AND (d.expires_at IS NULL OR d.expires_at>?)
+             AND u.disabled_at IS NULL""",
         (_hash(token), t),
     )
     if not row:

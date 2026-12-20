@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import smtplib
 import socket
 import ssl
@@ -17,12 +18,13 @@ from . import paths as path_guard
 
 log = logging.getLogger(__name__)
 
-# Kindle's Send-to-Kindle mail pipeline supports EPUB directly today, plus the
-# original personal-document formats it has always accepted.
-KINDLE_SUPPORTED_EXTS = {".epub", ".pdf", ".doc", ".docx", ".txt", ".mobi", ".azw3", ".azw"}
-# Which file to send when a work has several: EPUB first (Kindle's native path now),
-# then Amazon's own formats, then documents.
-KINDLE_PREFERENCE = [".epub", ".azw3", ".mobi", ".azw", ".pdf", ".docx", ".doc", ".txt"]
+# Send to Kindle mails the work's EPUB, or its PDF when it has no EPUB. Nothing is
+# converted, and Amazon stopped taking MOBI/AZW by mail in 2022.
+KINDLE_SUPPORTED_EXTS = {".epub", ".pdf"}
+KINDLE_PREFERENCE = [".epub", ".pdf"]
+KINDLE_MIME = {".epub": ("application", "epub+zip"), ".pdf": ("application", "pdf")}
+KINDLE_AUDIT_EVENT = "kindle.send"
+_EMAIL_IN_TEXT = re.compile(r"([A-Za-z0-9._%+-])[A-Za-z0-9._%+-]*@([A-Za-z0-9.-]+)")
 
 SETTINGS_KEY = "device.smtp"
 TLS_MODES = ("starttls", "ssl", "none")   # STARTTLS (587), implicit TLS (465), plain
@@ -45,6 +47,16 @@ def shutdown_mail_pool(wait: bool = True) -> None:
     pool, _mail_pool = _mail_pool, None
     if pool is not None:
         pool.shutdown(wait=wait)
+
+
+def mask_email(text: str) -> str:
+    """Every address in `text` cut to its first letter and domain (k***@kindle.com), so
+    logs and the audit trail never hold a full Kindle address."""
+    return _EMAIL_IN_TEXT.sub(r"\1***@\2", text or "")
+
+
+def max_attachment_bytes() -> int:
+    return max(1, settings.kindle_max_attachment_mb) * 1024 * 1024
 
 
 class MailError(Exception):
@@ -206,10 +218,10 @@ def deliver(cfg: dict[str, Any], msg: EmailMessage) -> None:
         raise MailError("timeout", f"Could not reach the mail server {cfg.get('host')}:{cfg.get('port') or 587}: timed out after {int(SMTP_TIMEOUT)} s")
     except MailError as exc:
         cause = exc.__cause__
-        log.warning("mail delivery failed [%s]: %s (%s: %s)", exc.kind, exc.message, type(cause).__name__ if cause else "-", cause or "")
+        log.warning("mail delivery failed [%s]: %s (%s: %s)", exc.kind, mask_email(exc.message), type(cause).__name__ if cause else "-", mask_email(str(cause or "")))
         raise
     except Exception as exc:
-        log.warning("mail delivery failed [unexpected]: %s: %s", type(exc).__name__, exc)
+        log.warning("mail delivery failed [unexpected]: %s: %s", type(exc).__name__, mask_email(str(exc)))
         raise MailError("unexpected", f"Sending failed: {type(exc).__name__}: {exc}") from exc
 
 
@@ -230,13 +242,13 @@ def send_test_email(to_email: str, *, by_user: str | None = None) -> dict[str, A
     return {"ok": True, "kind": "sent", "message": f"Sent a test message from {cfg['from_email']} to {to_email} via {cfg['host']}:{cfg.get('port') or 587} ({tls_mode(cfg)})"}
 
 
-def send_to_kindle(work_id: str, asset_id: str, to_email: str, *, by_user_id: str | None = None) -> dict[str, Any]:
-    cfg = db.get_setting(SETTINGS_KEY, {}) or {}
-    if not cfg.get("host") or not cfg.get("from_email"):
-        raise ValueError("Send-to-Kindle is not configured (Settings -> Devices)")
-    if not to_email:
-        raise ValueError("No Kindle email address on file for this account")
+class AttachmentTooLarge(ValueError):
+    """The file is bigger than the relay accepts; refused before any SMTP call."""
 
+
+def _kindle_file(work_id: str, asset_id: str) -> Path:
+    """The on-disk EPUB/PDF of the asset, checked against the relay size limit; raises
+    ValueError with a plain reason (nothing has been sent at that point)."""
     asset = db.one("SELECT * FROM media_assets WHERE id=? AND work_id=?", (asset_id, work_id))
     if not asset:
         raise ValueError("Asset not found")
@@ -247,29 +259,58 @@ def send_to_kindle(work_id: str, asset_id: str, to_email: str, *, by_user_id: st
         raise ValueError("No file available for this book")
     path = Path(files[0]["path"])
     if path.suffix.lower() not in KINDLE_SUPPORTED_EXTS:
-        raise ValueError(f"Kindle does not accept .{path.suffix.lstrip('.')} files")
+        raise ValueError(f"Kindle does not accept .{path.suffix.lstrip('.')} files here; only EPUB or PDF is sent")
     path = resolve_library_file(files[0]["path"])
     if path is None:
         raise ValueError("File is outside the library roots")
     if not path.exists():
         raise ValueError("File is missing on disk")
+    size, limit = path.stat().st_size, max_attachment_bytes()
+    if size > limit:
+        raise AttachmentTooLarge(f"{path.name} is {size / 1048576:.1f} MB; the mail relay takes attachments up to {limit // 1048576} MB")
+    return path
+
+
+def _audit_send(work_id: str, asset_id: str, by_user_id: str | None, to_email: str, outcome: str, *,
+                filename: str | None = None, reason: str | None = None) -> None:
+    """One audit row per send attempt: who, which work, the outcome and (created_at) when.
+    The address is masked and nothing of the book or the mail body is kept."""
+    db.add_history(KINDLE_AUDIT_EVENT, f"Send to Kindle {outcome}: {filename or 'no file'} (user {by_user_id or '-'})",
+                   work_id=work_id, asset_id=asset_id,
+                   data={"user_id": by_user_id, "work_id": work_id, "outcome": outcome, "filename": filename,
+                         "to": mask_email(to_email), "reason": reason})
+
+
+def send_to_kindle(work_id: str, asset_id: str, to_email: str, *, by_user_id: str | None = None) -> dict[str, Any]:
+    """Mail one EPUB/PDF of the work to `to_email` (the account's saved Kindle address)
+    through the configured relay. Raises ValueError before any SMTP call when the file
+    is unusable or too large, MailError when the relay fails; each attempt is audited."""
+    cfg = db.get_setting(SETTINGS_KEY, {}) or {}
+    if not cfg.get("host") or not cfg.get("from_email"):
+        raise ValueError("Send-to-Kindle is not configured (Settings -> Devices)")
+    if not to_email:
+        raise ValueError("No Kindle email address on file for this account")
+    try:
+        path = _kindle_file(work_id, asset_id)
+    except ValueError as exc:
+        _audit_send(work_id, asset_id, by_user_id, to_email, "rejected", reason=str(exc))
+        raise
 
     work = db.one("SELECT title FROM works WHERE id=?", (work_id,))
     msg = EmailMessage()
     msg["From"] = cfg["from_email"]
     msg["To"] = to_email
-    msg["Subject"] = f"Convert" if path.suffix.lower() not in (".epub", ".pdf") else ""
+    msg["Subject"] = ""
     msg.set_content(f"Sent from {settings.app_name}: {work['title'] if work else path.stem}")
-    msg.add_attachment(
-        path.read_bytes(), maintype="application", subtype="octet-stream", filename=path.name,
-    )
+    maintype, subtype = KINDLE_MIME[path.suffix.lower()]
+    msg.add_attachment(path.read_bytes(), maintype=maintype, subtype=subtype, filename=path.name)
 
-    deliver(cfg, msg)
-
-    # Audit: who sent which file of which work. The address is a delivery detail of the
-    # person's own account, never the mail body; nothing else about the message is kept.
-    db.add_history("device.sent", f"Sent {path.name} to Kindle ({to_email})", work_id=work_id, asset_id=asset_id,
-                   data={"user_id": by_user_id, "to": to_email, "filename": path.name})
+    try:
+        deliver(cfg, msg)
+    except MailError as exc:
+        _audit_send(work_id, asset_id, by_user_id, to_email, "failed", filename=path.name, reason=exc.kind)
+        raise
+    _audit_send(work_id, asset_id, by_user_id, to_email, "sent", filename=path.name)
     return {"sent": True, "to": to_email, "filename": path.name}
 
 

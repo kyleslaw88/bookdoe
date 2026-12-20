@@ -138,7 +138,7 @@ def kid(monkeypatch):
         csrf = admin.post("/api/v1/auth/setup", json={"username": "ada", "password": "a-very-long-admin-password"}).json()["csrf"]
         r = admin.post("/api/v1/users", json={"username": "junior", "password": "a-very-long-kid-password", "access_scope": "kids"},
                        headers={"X-CSRF-Token": csrf})
-        assert r.status_code == 200, r.text
+        assert r.status_code == 201, r.text
     kid = TestClient(main_module.app)
     assert kid.post("/api/v1/auth/login", json={"username": "junior", "password": "a-very-long-kid-password"}).status_code == 200
     return kid

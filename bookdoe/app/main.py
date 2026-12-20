@@ -13,7 +13,7 @@ import threading
 from typing import Any, Literal
 from urllib.parse import quote
 
-from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi import BackgroundTasks, Body, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, model_validator
@@ -23,11 +23,12 @@ from . import setup as setup_svc
 from . import player_api as _player_api  # Player API module; also hosts the Kindle helpers
 from . import discover_api as _discover_api  # Discover chat routes (Player lane)
 from . import podcast_api as _podcast_api  # Podcast played-state routes (Player lane)
+from . import compat_abs  # Audiobookshelf-compatible API for third-party players (off by default)
 from . import podcast_library_api as _podcast_library_api  # Podcast show/season/episode read routes
 from .config import settings
 from .crypto import encrypt_secret, scrub_secrets
 from .integrations import indexers as indexer_api, downloaders as downloader_api
-from .services import buildinfo, family, readiness, metadata, scanner, migration, releases, downloads, importer, scheduler, monitoring, authormerge, backup, covers, repair, localmeta, tagging, series as series_service, seriesheal, seriesnorm, recommendations, devices, failures, search as search_service, search_candidates as candidate_service, paths as path_guard, editions as editions_service, review_triage, review_bulk, kidsrecheck, signin, audience as audience_service, discover_chat, request_search, llmclient, reader, files as files_service, fileverify, fileops, maintenance, workmerge, workdupes, redundantfiles, filetrash, writelimit, quality, upgrades, wanted_search, acquisition as acquisition_svc, conversion, derived, assetformats, ownership, dupefinder, bulkmerge, managedbuild, mediatools, tracks as tracks_svc
+from .services import buildinfo, family, readiness, metadata, scanner, migration, releases, downloads, importer, scheduler, monitoring, authormerge, backup, covers, repair, localmeta, tagging, series as series_service, seriesheal, seriesnorm, recommendations, devices, failures, search as search_service, search_candidates as candidate_service, paths as path_guard, editions as editions_service, review_triage, review_bulk, kidsrecheck, signin, audience as audience_service, discover_chat, request_search, llmclient, reader, files as files_service, fileverify, fileops, maintenance, notifications, workmerge, workdupes, redundantfiles, filetrash, writelimit, quality, upgrades, wanted_search, acquisition as acquisition_svc, conversion, derived, assetformats, ownership, dupefinder, bulkmerge, managedbuild, mediatools, portability, tracks as tracks_svc, opds, metadata_plugins
 
 logging.basicConfig(level=getattr(logging, settings.log_level.upper(), logging.INFO), format="%(asctime)s %(levelname)s %(name)s %(message)s")
 # httpx/httpcore log every request URL at INFO. Download-client and indexer APIs
@@ -79,6 +80,12 @@ async def lifespan(app: FastAPI):
     auth.ensure_anonymous_user()
     # Pre-warm capabilities so warnings are logged at startup, not on first request.
     mediatools.capabilities()
+    # A broken plugin is logged and skipped inside load_plugins; this guard keeps even an
+    # unexpected failure there from stopping the app.
+    try:
+        metadata_plugins.load_plugins()
+    except Exception:
+        log.exception("metadata plugins could not be loaded")
     task = asyncio.create_task(scheduler.run_scheduler()) if settings.scheduler_enabled else None
     log.info("%s %s started", settings.app_name, __version__)
     yield
@@ -174,7 +181,7 @@ async def security_headers(request: Request, call_next):
     proto = request.headers.get("x-forwarded-proto", request.url.scheme).split(",")[0].strip().lower()
     if proto == "https" or settings.public_url.lower().startswith("https://"):
         response.headers.setdefault("Strict-Transport-Security", _HSTS)
-    if request.url.path.startswith("/api/"):
+    if request.url.path.startswith(("/api/", "/compat/")):
         response.headers.setdefault("Cache-Control", "no-store")
     # Pentest hardening: tell an API-key client its key is about to expire.
     key_exp = request.scope.get("alx_key_expires_at")
@@ -551,7 +558,9 @@ class ConversionBulkRequest(BaseModel):
 
 
 class KindleSendRequest(BaseModel):
-    asset_id: str
+    # The recipient is never taken from the request: only the account's saved address.
+    model_config = ConfigDict(extra="forbid")
+    asset_id: str | None = None   # omitted: the work's EPUB, else its PDF
 
 
 class ProgressRequest(BaseModel):
@@ -568,6 +577,13 @@ class ProgressRequest(BaseModel):
     seek: bool = False  # explicit jump: skips the audiobook regression guard
     client_updated_at: float | None = Field(default=None, ge=0)
     duration: float | None = Field(default=None, ge=0)
+
+
+class ReadingProgressRequest(ProgressRequest):
+    """POST /api/v1/reading-progress: a ProgressRequest that names its work and asset in
+    the body, for clients that sync positions without walking the library routes."""
+    work_id: str = Field(min_length=1, max_length=64)
+    asset_id: str = Field(min_length=1, max_length=64)
 
 
 class ClassifyRequest(BaseModel):
@@ -804,6 +820,7 @@ def _user_public(row: dict[str, Any]) -> dict[str, Any]:
         "auth_source": row["auth_source"], "is_admin": bool(row["is_admin"]), "access_scope": row.get("access_scope", "full"),
         "account_type": auth.account_type(row), "linked_identity": bool(row.get("auth_subject")),
         "kindle_email": row.get("kindle_email"), "created_at": row["created_at"], "last_login_at": row.get("last_login_at"),
+        "active": not auth.is_disabled(row), "disabled_at": row.get("disabled_at"),
     }
 
 
@@ -812,7 +829,7 @@ def list_users(user=Depends(auth.require_admin)):
     return {"items": [_user_public(u) for u in db.all("SELECT * FROM users ORDER BY created_at")]}
 
 
-@app.post("/api/v1/users")
+@app.post("/api/v1/users", status_code=201)
 def create_user(req: UserCreateRequest, request: Request, _=Depends(auth.require_csrf), user=Depends(auth.require_admin)):
     if db.one("SELECT id FROM users WHERE username=? COLLATE NOCASE", (req.username,)):
         raise HTTPException(409, "That username is already taken")
@@ -850,8 +867,8 @@ def update_user(user_id: str, req: UserUpdateRequest, request: Request, _=Depend
     fields, values = ["access_scope=?", "is_admin=?"], [access_scope, int(is_admin)]
     if req.display_name is not None:
         fields.append("display_name=?"); values.append(req.display_name)
-    if req.kindle_email is not None:
-        fields.append("kindle_email=?"); values.append(req.kindle_email or None)
+    if "kindle_email" in req.model_fields_set:   # explicit null or "" clears it
+        fields.append("kindle_email=?"); values.append(_player_api.clean_kindle_email(req.kindle_email))
     if req.password:
         from .crypto import hash_password
         fields.append("password_hash=?"); values.append(hash_password(req.password))
@@ -886,6 +903,49 @@ def delete_user(user_id: str, request: Request, _=Depends(auth.require_csrf), us
     with db.tx() as conn:
         conn.execute("DELETE FROM users WHERE id=?", (user_id,))
     return {"ok": True}
+
+
+def _set_user_active(user_id: str, active: bool, actor: dict[str, Any]) -> dict[str, Any]:
+    target = db.one("SELECT * FROM users WHERE id=?", (user_id,))
+    if not target:
+        raise HTTPException(404, "User not found")
+    if not active:
+        if user_id == actor["id"]:
+            raise HTTPException(400, "Cannot deactivate your own account")
+        if target["is_admin"] and not db.one("SELECT COUNT(*) n FROM users WHERE is_admin=1 AND disabled_at IS NULL AND id<>?", (user_id,))["n"]:
+            raise HTTPException(400, "Cannot deactivate the last active administrator")
+    if auth.is_disabled(target) != active:
+        return _user_public(target)     # already in the requested state
+    # Credentials are left in place, not revoked: auth refuses all of them while disabled_at
+    # is set, and reactivating gives the person their keys and devices back unchanged.
+    with db.tx() as conn:
+        conn.execute("UPDATE users SET disabled_at=?,updated_at=? WHERE id=?", (None if active else db.now(), db.now(), user_id))
+    db.add_history("auth.user_activated" if active else "auth.user_deactivated",
+                   f"'{target['username']}' {'reactivated' if active else 'deactivated'} (by {actor.get('username') or actor['id']})",
+                   data={"user_id": user_id, "by": actor["id"]})
+    return _user_public(db.one("SELECT * FROM users WHERE id=?", (user_id,)))
+
+
+@app.post("/api/v1/users/{user_id}/deactivate")
+def deactivate_user(user_id: str, request: Request, _=Depends(auth.require_csrf), user=Depends(auth.require_admin)):
+    """Switch an account off without deleting it: its data stays, but no session, API key,
+    device or password of it authenticates until it is reactivated."""
+    return _set_user_active(user_id, False, user)
+
+
+@app.post("/api/v1/users/{user_id}/activate")
+def activate_user(user_id: str, request: Request, _=Depends(auth.require_csrf), user=Depends(auth.require_admin)):
+    return _set_user_active(user_id, True, user)
+
+
+@app.get("/api/v1/users/{user_id}/progress")
+def user_progress(user_id: str, user=Depends(auth.require_admin)):
+    """Any account's reading positions, for an administrator (an admin-level key included).
+    Everyone else reads only their own, through the Player API's /progress."""
+    target = db.one("SELECT * FROM users WHERE id=?", (user_id,))
+    if not target:
+        raise HTTPException(404, "User not found")
+    return {"user_id": user_id, "items": _player_api._progress_rows(target, None)}
 
 
 # ---------- Dashboard/library ----------
@@ -1391,6 +1451,27 @@ def work_refresh(work_id: str, req: RefreshWorkRequest, request: Request, _=Depe
     return result
 
 
+@app.post("/api/v1/library/{work_id}/enrich")
+def work_enrich(work_id: str, request: Request, _=Depends(auth.require_csrf), user=Depends(auth.require_full_access)):
+    """Enrich a work from the configured metadata sources, in priority order (fills empty fields only)."""
+    try:
+        return metadata_plugins.enrich_work(work_id)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc))
+
+
+@app.get("/api/v1/admin/metadata-sources")
+def metadata_sources(user=Depends(auth.require_admin)):
+    """Loaded metadata sources, their effective settings and any plugin load errors."""
+    return metadata_plugins.get_registry().describe()
+
+
+@app.post("/api/v1/admin/metadata-sources/reload")
+def metadata_sources_reload(_=Depends(auth.require_csrf), user=Depends(auth.require_admin)):
+    """Re-scan the plugin directory."""
+    return metadata_plugins.load_plugins().describe()
+
+
 @app.patch("/api/v1/library/{work_id}/monitor")
 def monitor_work(work_id: str, req: MonitorRequest, request: Request, _=Depends(auth.require_csrf), user=Depends(auth.require_full_access)):
     if not db.one("SELECT id FROM works WHERE id=?", (work_id,)):
@@ -1787,6 +1868,29 @@ def placeholder_cleanup(req: PlaceholderCleanupRequest | None = None, _=Depends(
     return ownership.cleanup_placeholders(apply=apply, work_id=req.work_id if req else None, user=user)
 
 
+@app.get("/api/v1/admin/export")
+def library_export(collection: str | None = None, work_id: list[str] | None = Query(None), user=Depends(auth.require_admin)):
+    """Library metadata as a versioned JSON file; ``collection`` (tag id or name) and/or ``work_id`` export a subset."""
+    try:
+        doc = portability.export_library(collection=collection, work_ids=work_id)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc))
+    name = f"bookdoe-library-{doc['exported_at'][:10]}.json"
+    return JSONResponse(doc, headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
+@app.post("/api/v1/admin/import")
+def library_import(doc: Any = Body(...), mode: Literal["merge", "replace", "dry_run"] = "merge",
+                   _=Depends(auth.require_csrf), user=Depends(auth.require_admin)):
+    """Import an export file: merge (skip records that already exist), replace (clear the library first) or dry_run (report only)."""
+    if mode != "dry_run":
+        _write_budget(user)
+    try:
+        return portability.import_library(doc, mode)
+    except portability.ImportRejected as exc:
+        raise HTTPException(400, {"message": str(exc), "errors": exc.errors})
+
+
 @app.get("/api/v1/works/{work_id}/redundant-files")
 def work_redundant_files(work_id: str, user=Depends(auth.require_admin)):
     if not db.one("SELECT 1 x FROM works WHERE id=?", (work_id,)):
@@ -1930,6 +2034,34 @@ def maintenance_run(req: MaintenanceRunRequest | None = None, _=Depends(auth.req
         raise HTTPException(400, f"Unknown detector: {exc.args[0]}")
     except maintenance.MaintenanceBusy as exc:
         raise HTTPException(409, str(exc))
+
+
+# ---------- Notifications (P5-30) ----------
+@app.get("/api/v1/notifications")
+def notification_list(
+    type: str | None = Query(None, pattern="^(scan_complete|match_found|maintenance_alert|import_error)$"),
+    severity: str | None = Query(None, pattern="^(info|warning|error)$"),
+    read: bool | None = None,
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    user=Depends(auth.require_admin),
+):
+    """Read and unread notifications, newest first; ``read=false`` gives the unread list."""
+    return notifications.list_notifications(type=type, severity=severity, read=read, limit=limit, offset=offset)
+
+
+@app.post("/api/v1/notifications/{notification_id}/read")
+def notification_mark_read(notification_id: str, _=Depends(auth.require_csrf), user=Depends(auth.require_admin)):
+    row = notifications.mark_read(notification_id)
+    if row is None:
+        raise HTTPException(404, "Notification not found")
+    return row
+
+
+@app.delete("/api/v1/notifications")
+def notification_clear_read(_=Depends(auth.require_csrf), user=Depends(auth.require_admin)):
+    """Bulk-clear read notifications; unread ones are kept."""
+    return {"deleted": notifications.clear_read()}
 
 
 # ---------- Authors / discovery monitoring ----------
@@ -2769,7 +2901,7 @@ def naming_preview(
         raise HTTPException(400, str(exc))
 
 
-# ---------- File-operation plans (Part XXIV: plan + preview only; no execute route) ----------
+# ---------- File-operation plans (Part XXIV: plan, preview, execute) ----------
 class FilePlanRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     kind: str
@@ -2812,6 +2944,35 @@ def cancel_file_plan(plan_id: str, request: Request, _=Depends(auth.require_csrf
         return fileops.cancel_plan(plan_id)
     except (fileops.PlanNotFound, fileops.PlanConflict) as exc:
         raise _plan_http_error(exc)
+
+
+class FilePlanExecuteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    confirm: Any = None
+
+
+@app.post("/api/v1/file-plans/{plan_id}/execute")
+def execute_file_plan(plan_id: str, req: FilePlanExecuteRequest | None = None, _=Depends(auth.require_csrf), user=Depends(auth.require_admin)):
+    """Run a previewed plan. Needs {"confirm": true}; anything else is 400 before the plan is read.
+
+    200 with the final plan whatever the outcome: status is executed, failed or rolled_back,
+    with each step's status, error, the audit trail and a per-step verification report.
+    A plan that cannot be claimed (not previewed, expired, refused, already running or
+    executed, another plan running) is 409; an unknown plan is 404.
+    """
+    if req is None or req.confirm is not True:
+        raise HTTPException(400, 'Executing a plan moves files: send {"confirm": true}')
+    try:
+        out = fileops.execute_plan(plan_id, user)
+    except (fileops.PlanNotFound, fileops.PlanConflict) as exc:
+        raise _plan_http_error(exc)
+    out["audit"] = fileops.audit_trail(plan_id)
+    out["verification"] = [
+        {"step_id": a["step_id"], "ok": a["event"] == "done", "phase": a["detail"].get("phase", "verify"),
+         "checks": a["detail"].get("checks", []), "error": a["detail"].get("error")}
+        for a in out["audit"] if a["event"] in ("done", "failed")
+    ]
+    return out
 
 
 @app.get("/api/v1/settings/import")
@@ -3234,6 +3395,38 @@ def backups(user=Depends(auth.require_admin)):
 @app.post("/api/v1/system/backups")
 def make_backup(request: Request, _=Depends(auth.require_csrf), user=Depends(auth.require_admin)):
     return backup.create_backup()
+
+
+@app.post("/api/v1/admin/backup")
+def admin_backup(request: Request, _=Depends(auth.require_csrf), user=Depends(auth.require_admin)):
+    """Take a consistent online snapshot and return it as a download."""
+    made = backup.create_backup()
+    return FileResponse(settings.backup_dir / made["database"], filename=made["database"], media_type="application/vnd.sqlite3",
+                        headers={"X-Backup-Sha256": made["sha256"]})
+
+
+@app.get("/api/v1/admin/backups")
+def admin_backups(user=Depends(auth.require_admin)):
+    return {"items": backup.history(), "limit": settings.backup_history}
+
+
+@app.post("/api/v1/admin/restore/token")
+def admin_restore_token(request: Request, _=Depends(auth.require_csrf), user=Depends(auth.require_admin)):
+    """Step one of a restore: a short-lived confirmation token to send back as X-Restore-Token."""
+    return backup.restore_token(str(user.get("id") or ""))
+
+
+@app.post("/api/v1/admin/restore")
+async def admin_restore(request: Request, _=Depends(auth.require_csrf), user=Depends(auth.require_admin)):
+    """Replace the live database with the uploaded one (raw SQLite bytes as the body, no multipart
+    dependency). Needs the X-Restore-Token from /api/v1/admin/restore/token."""
+    if not backup.check_restore_token(request.headers.get("x-restore-token"), str(user.get("id") or "")):
+        raise HTTPException(400, {"message": "A restore needs a valid X-Restore-Token from POST /api/v1/admin/restore/token.", "code": "confirmation_required"})
+    data = await request.body()
+    try:
+        return await asyncio.to_thread(backup.restore_database, data)
+    except backup.RestoreError as exc:
+        raise HTTPException(500 if exc.code == "restore_failed" else 400, {"message": str(exc), "code": exc.code})
 
 
 # ---------- Series ----------
@@ -3774,6 +3967,32 @@ def put_signin_settings(req: SigninSettingsRequest, request: Request, _=Depends(
     return after
 
 
+class CompatSettingsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    abs_enabled: StrictBool
+
+
+def _compat_settings() -> dict[str, Any]:
+    return {"abs_enabled": compat_abs.abs_enabled(), "abs_env_override": compat_abs.env_override(),
+            "abs_env_name": compat_abs.ENV_NAME, "abs_url": settings.public_url + compat_abs.PREFIX}
+
+
+@app.get("/api/v1/settings/compat")
+def get_compat_settings(user=Depends(auth.require_admin)):
+    return _compat_settings()
+
+
+@app.put("/api/v1/settings/compat")
+def put_compat_settings(req: CompatSettingsRequest, request: Request, _=Depends(auth.require_csrf), user=Depends(auth.require_admin)):
+    """Turn the Audiobookshelf-compatible player API on or off (admin, audited). The env var, when set, decides."""
+    if compat_abs.env_override() is not None:
+        raise HTTPException(409, f"{compat_abs.ENV_NAME} is set in the environment and decides this setting")
+    db.set_setting(compat_abs.SETTING_KEY, req.abs_enabled)
+    db.add_history("settings.compat", f"Audiobookshelf player API turned {'on' if req.abs_enabled else 'off'} (by {user.get('username')})",
+                   data={"abs_enabled": req.abs_enabled, "by": user["id"]})
+    return _compat_settings()
+
+
 @app.get("/api/v1/settings/acquisition", dependencies=[Depends(acquisition_svc.require_acquisition)])
 def get_acquisition_settings(user=Depends(auth.require_admin)):
     return wanted_search.get_settings()
@@ -3858,7 +4077,7 @@ def retry_conversion(conversion_id: str, request: Request, _=Depends(auth.requir
 
 
 @app.post("/api/v1/library/{work_id}/send/kindle")
-def send_to_kindle(work_id: str, req: KindleSendRequest, request: Request, _=Depends(auth.require_csrf), user=Depends(auth.require_user)):
+def send_to_kindle(work_id: str, request: Request, req: KindleSendRequest | None = None, _=Depends(auth.require_csrf), user=Depends(auth.require_user)):
     """Any signed-in account may send a book it can see - including a kids account,
     to its own kindle_email. It is a delivery of something already on their shelf,
     not an acquisition or a settings change."""
@@ -3869,9 +4088,12 @@ def send_to_kindle(work_id: str, req: KindleSendRequest, request: Request, _=Dep
     to_email = user.get("kindle_email")
     if not to_email:
         raise HTTPException(400, "No Kindle email address on file - set one in your account settings")
+    asset_id = req.asset_id if req and req.asset_id else (devices.best_sendable(work_id) or {}).get("asset_id")
+    if not asset_id:
+        raise HTTPException(400, "This book has no EPUB or PDF to send to a Kindle")
     _player_api.kindle_rate_limit(user)
     try:
-        return devices.send_to_kindle(work_id, req.asset_id, to_email, by_user_id=user["id"])
+        return devices.send_to_kindle(work_id, asset_id, to_email, by_user_id=user["id"])
     except ValueError as exc:
         raise HTTPException(400, str(exc))
     except devices.MailError as exc:
@@ -3943,6 +4165,33 @@ def delete_progress(work_id: str, asset_id: str, request: Request, _=Depends(aut
         raise HTTPException(404, "Not found", headers=_NO_STORE)
     reader.clear_progress(asset_id, user["id"])
     return {"asset_id": asset_id, "progress": None}
+
+
+def _reading_progress_item(work_id: str, row: dict[str, Any]) -> dict[str, Any]:
+    """A media_progress row in the /reading-progress shape: last_read_at is the server's updated_at."""
+    return {**row, "work_id": work_id, "last_read_at": row["updated_at"]}
+
+
+@app.get("/api/v1/reading-progress")
+def get_reading_progress(work_id: str = Query(..., min_length=1, max_length=64), asset_id: str | None = Query(None, max_length=64),
+                         user=Depends(auth.require_user)):
+    """This account's positions in the work, one item per asset (ebook and audiobook are separate)."""
+    if not tagging.is_visible_to(work_id, user):
+        raise HTTPException(404, "Not found", headers=_NO_STORE)
+    rows = reader.progress_for_work(work_id, user["id"])
+    if asset_id is not None:
+        rows = [r for r in rows if r["asset_id"] == asset_id]
+    return {"work_id": work_id, "items": [_reading_progress_item(work_id, r) for r in rows]}
+
+
+@app.post("/api/v1/reading-progress")
+def post_reading_progress(req: ReadingProgressRequest, request: Request, _=Depends(auth.require_csrf), user=Depends(auth.require_user)):
+    """Create or update this account's position in one asset. Same budget, visibility and
+    conflict rule as PUT /api/v1/library/{work}/progress/{asset}; an identical re-send
+    updates the one row rather than adding another."""
+    item = ProgressRequest(**req.model_dump(exclude={"work_id", "asset_id"}))
+    res = put_progress(req.work_id, req.asset_id, item, request, None, user)
+    return _reading_progress_item(req.work_id, res)
 
 
 @app.get("/api/v1/library/{work_id}/files/{file_id}")
@@ -4092,6 +4341,207 @@ def opds_file(file_id: str, request: Request, user=Depends(_opds_user)):
     if safe is None:
         raise HTTPException(403, "File path is not inside any known root")
     return FileResponse(safe, filename=safe.name, media_type=_mime(safe.suffix.lower()))
+
+
+# OPDS 1.2 catalog (#409): a navigation root at /opds, browse feeds, publication feeds
+# and OpenSearch. Same credentials as the catalogs above (_opds_user); downloads use
+# /opds/files and covers /opds/covers, both behind that gate too.
+def _opds_xml(body: bytes, feed_type: str) -> Response:
+    return Response(body, media_type=feed_type, headers={"Cache-Control": "private, no-store"})
+
+
+def _opds_base(request: Request) -> str:
+    return str(request.base_url).rstrip("/")
+
+
+def _opds_categories(base: str, updated: str) -> list:
+    return [
+        opds.nav_entry(entry_id="urn:bookdoe:opds:author", title="Authors", link=base + "/opds/navigation/author",
+                       link_type=opds.NAV_TYPE, updated=updated, content="Browse by author"),
+        opds.nav_entry(entry_id="urn:bookdoe:opds:series", title="Series", link=base + "/opds/navigation/series",
+                       link_type=opds.NAV_TYPE, updated=updated, content="Browse by series"),
+        opds.nav_entry(entry_id="urn:bookdoe:opds:tag", title="Tags", link=base + "/opds/navigation/tag",
+                       link_type=opds.NAV_TYPE, updated=updated, content="Browse by tag"),
+        opds.nav_entry(entry_id="urn:bookdoe:opds:recent", title="Recently added", link=base + "/opds/navigation/recent",
+                       link_type=opds.ACQ_TYPE, updated=updated, content="Newest additions first"),
+    ]
+
+
+def _opds_nav_links(base: str, path: str) -> list[dict[str, str]]:
+    return [
+        {"rel": "self", "href": base + path, "type": opds.NAV_TYPE},
+        {"rel": "start", "href": base + "/opds", "type": opds.NAV_TYPE},
+        {"rel": "search", "href": base + "/opds/search.xml", "type": opds.OPENSEARCH_TYPE},
+        {"rel": "http://opds-spec.org/sort/new", "href": base + "/opds/navigation/recent", "type": opds.ACQ_TYPE},
+    ]
+
+
+@app.get("/opds", response_class=Response)
+def opds_root(request: Request, user=Depends(_opds_user)):
+    """Root navigation feed: the libraries (all, ebooks, audiobooks) and the categories."""
+    base, now = _opds_base(request), opds.timestamp(None)
+    counts = opds.library_counts(user)
+    libraries = [
+        ("all", "All books", base + "/opds/publications", counts["all"]),
+        ("ebook", "Ebooks", base + "/opds/publications?kind=ebook", counts["ebook"]),
+        ("audiobook", "Audiobooks", base + "/opds/publications?kind=audiobook", counts["audiobook"]),
+    ]
+    entries = [
+        opds.nav_entry(entry_id=f"urn:bookdoe:opds:library:{key}", title=title, link=link, link_type=opds.ACQ_TYPE,
+                       updated=now, content=f"{n} books", count=n)
+        for key, title, link, n in libraries
+    ]
+    entries += _opds_categories(base, now)
+    body = opds.feed(feed_id=f"{settings.public_url}/opds", title=str(settings.app_name), updated=now,
+                     links=_opds_nav_links(base, "/opds"), entries=entries)
+    return _opds_xml(body, opds.NAV_TYPE)
+
+
+@app.get("/opds/navigation", response_class=Response)
+def opds_navigation(request: Request, user=Depends(_opds_user)):
+    base, now = _opds_base(request), opds.timestamp(None)
+    body = opds.feed(feed_id=f"{settings.public_url}/opds/navigation", title="Browse", updated=now,
+                     links=_opds_nav_links(base, "/opds/navigation"), entries=_opds_categories(base, now))
+    return _opds_xml(body, opds.NAV_TYPE)
+
+
+_OPDS_FACET_FILTER = {"author": "author_id", "series": "series_id", "tag": "tag_id"}
+_OPDS_FACET_TITLE = {"author": "Authors", "series": "Series", "tag": "Tags"}
+
+
+def _opds_acquisition(request: Request, user: dict, *, path: str, title: str, limit: int, offset: int,
+                      query: dict[str, Any], **filters: Any) -> Response:
+    pubs, next_offset, total, works = _opds_publications(request, user, limit=limit, offset=offset, **filters)
+    base = _opds_base(request)
+    updated = max((w["updated_at"] for w in works if w.get("updated_at") is not None), default=None)
+    body = opds.feed(
+        feed_id=opds.href(str(settings.public_url), path, **query), title=title, updated=opds.timestamp(updated),
+        links=opds.page_links(base, path, opds.ACQ_TYPE, limit=limit, offset=offset, next_offset=next_offset, **query),
+        entries=[opds.publication_entry(p) for p in pubs], total=total, offset=offset, limit=limit,
+    )
+    return _opds_xml(body, opds.ACQ_TYPE)
+
+
+@app.get("/opds/navigation/recent", response_class=Response)
+def opds_recent(
+    request: Request,
+    user=Depends(_opds_user),
+    limit: int = Query(50, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+):
+    return _opds_acquisition(request, user, path="/opds/navigation/recent", title="Recently added",
+                             limit=limit, offset=offset, query={}, order="w.added_at DESC,w.id")
+
+
+@app.get("/opds/navigation/{facet}", response_class=Response)
+def opds_facet(
+    facet: str,
+    request: Request,
+    user=Depends(_opds_user),
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+):
+    """Authors, series or tags that have at least one visible, downloadable work."""
+    if facet not in opds.FACETS:
+        raise HTTPException(404, "Not found")
+    rows, total = opds.browse(facet, user, limit=limit, offset=offset)
+    base, path = _opds_base(request), f"/opds/navigation/{facet}"
+    entries = [
+        opds.nav_entry(
+            entry_id=f"urn:bookdoe:opds:{facet}:{r['id']}", title=r["name"],
+            link=opds.href(base, "/opds/publications", **{_OPDS_FACET_FILTER[facet]: r["id"]}),
+            link_type=opds.ACQ_TYPE, updated=opds.timestamp(r["u"]),
+            content=f"{r['n']} book" + ("" if r["n"] == 1 else "s"), count=r["n"],
+        )
+        for r in rows
+    ]
+    next_offset = offset + len(rows) if offset + len(rows) < total else None
+    updated = max((r["u"] for r in rows if r["u"] is not None), default=None)
+    body = opds.feed(
+        feed_id=f"{settings.public_url}{path}", title=_OPDS_FACET_TITLE[facet], updated=opds.timestamp(updated),
+        links=opds.page_links(base, path, opds.NAV_TYPE, limit=limit, offset=offset, next_offset=next_offset),
+        entries=entries, total=total, offset=offset, limit=limit,
+    )
+    return _opds_xml(body, opds.NAV_TYPE)
+
+
+@app.get("/opds/publications", response_class=Response)
+def opds_publications_feed(
+    request: Request,
+    user=Depends(_opds_user),
+    author_id: str | None = None,
+    series_id: str | None = None,
+    tag_id: str | None = None,
+    kind: Literal["ebook", "audiobook"] | None = None,
+    limit: int = Query(50, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+):
+    """Acquisition feed of works, optionally narrowed to one author, series, tag or media kind."""
+    where: list[str] = []
+    params: list[Any] = []
+    order, order_params = "w.sort_title,w.title,w.id", ()
+    title = "All books"
+    if author_id:
+        where.append("EXISTS (SELECT 1 FROM work_contributors wc WHERE wc.work_id=w.id AND wc.contributor_id=? AND wc.role='author')")
+        params.append(author_id)
+        row = db.one("SELECT name FROM contributors WHERE id=?", (author_id,))
+        title = row["name"] if row else title
+    if series_id:
+        where.append("EXISTS (SELECT 1 FROM series_memberships sm WHERE sm.work_id=w.id AND sm.series_id=?)")
+        params.append(series_id)
+        # Reading order: numeric position first, unnumbered works after, then title.
+        order = ("(SELECT CAST(sm.position AS REAL) FROM series_memberships sm WHERE sm.work_id=w.id AND sm.series_id=?) IS NULL,"
+                 "(SELECT CAST(sm.position AS REAL) FROM series_memberships sm WHERE sm.work_id=w.id AND sm.series_id=?),"
+                 "w.sort_title,w.title,w.id")
+        order_params = (series_id, series_id)
+        row = db.one("SELECT name FROM series WHERE id=?", (series_id,))
+        title = row["name"] if row else title
+    if tag_id:
+        where.append("EXISTS (SELECT 1 FROM work_tags wt WHERE wt.work_id=w.id AND wt.tag_id=?)")
+        params.append(tag_id)
+        row = db.one("SELECT name FROM tags WHERE id=?", (tag_id,))
+        title = row["name"] if row else title
+    if kind:
+        where.append(opds.KIND_HAS_FILE)
+        params.append(kind)
+        if not (author_id or series_id or tag_id):
+            title = {"ebook": "Ebooks", "audiobook": "Audiobooks"}[kind]
+    query = {"author_id": author_id, "series_id": series_id, "tag_id": tag_id, "kind": kind}
+    return _opds_acquisition(request, user, path="/opds/publications", title=title, limit=limit, offset=offset,
+                             query=query, where=tuple(where), params=tuple(params), order=order, order_params=order_params)
+
+
+@app.get("/opds/search", response_class=Response)
+def opds_search(
+    request: Request,
+    user=Depends(_opds_user),
+    q: str = Query(..., min_length=1, max_length=200),
+    limit: int = Query(50, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+):
+    """Search by title, author or description (case-insensitive substring)."""
+    like = "%" + q.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+    clause = ("(w.title LIKE ? ESCAPE '\\' OR w.subtitle LIKE ? ESCAPE '\\' OR w.description LIKE ? ESCAPE '\\' "
+              "OR EXISTS (SELECT 1 FROM work_contributors wc JOIN contributors c ON c.id=wc.contributor_id "
+              "WHERE wc.work_id=w.id AND wc.role='author' AND c.name LIKE ? ESCAPE '\\'))")
+    return _opds_acquisition(request, user, path="/opds/search", title=f"Search: {q}", limit=limit, offset=offset,
+                             query={"q": q}, where=(clause,), params=(like, like, like, like))
+
+
+@app.get("/opds/search.xml", response_class=Response)
+def opds_opensearch(request: Request, user=Depends(_opds_user)):
+    return _opds_xml(opds.opensearch_description(_opds_base(request), str(settings.app_name)), opds.OPENSEARCH_TYPE)
+
+
+@app.get("/opds/covers/{work_id}")
+def opds_cover(work_id: str, user=Depends(_opds_user)):
+    """Cover art for OPDS readers: the library cover route does not accept HTTP Basic,
+    which is how most of them authenticate."""
+    hit = covers.cached(work_id) if tagging.is_visible_to(work_id, user) else None
+    if not hit:
+        raise HTTPException(404, "No cover available")
+    return FileResponse(hit["path"], media_type=hit.get("content_type") or "image/jpeg",
+                        headers={"Cache-Control": "private, max-age=86400"})
 
 
 # ---------- Helpers ----------
@@ -4353,6 +4803,10 @@ def _opds_publications(
     user: dict[str, Any] | None = None,
     limit: int = 50,
     offset: int = 0,
+    where: tuple[str, ...] = (),
+    params: tuple[Any, ...] = (),
+    order: str = "w.sort_title,w.title,w.id",
+    order_params: tuple[Any, ...] = (),
 ) -> tuple[list[dict[str, Any]], int | None, int, list[dict[str, Any]]]:
     """Return OPDS publications for a page.
 
@@ -4362,27 +4816,33 @@ def _opds_publications(
     page length).  ``works`` is the list of
     work dicts for this page (including ``updated_at``) so callers can derive
     page-level metadata without extra queries.
+
+    ``where``/``params`` narrow the feed (author, series, tag, kind, search) and
+    ``order``/``order_params`` sort it; all are fixed SQL from the OPDS routes.
     """
     # Only works with at least one present file can appear in the feed, so the
     # filter lives in SQL: total, LIMIT/OFFSET and the next link then all agree.
-    visible_clause, vparams = tagging.kids_visibility(user)
-    visible = (
-        f"{visible_clause} AND EXISTS ("  # nosec B608
-        "SELECT 1 FROM media_assets ma JOIN media_files mf ON mf.asset_id=ma.id "
-        "WHERE ma.work_id=w.id AND mf.missing=0)"
-    )
+    visible_clause, vparams = opds.visible(user)
+    visible = " AND ".join((visible_clause, *where))
+    vparams = (*vparams, *params)
     total = db.one(
         f"SELECT COUNT(*) n FROM works w WHERE {visible}", vparams,  # nosec B608
     )["n"]
     works = db.all(
         f"SELECT w.* FROM works w WHERE {visible} "  # nosec B608
-        "ORDER BY w.sort_title,w.title,w.id LIMIT ? OFFSET ?",
-        (*vparams, limit, offset),
+        f"ORDER BY {order} LIMIT ? OFFSET ?",
+        (*vparams, *order_params, limit, offset),
     )
 
     # Batch-load summaries for this page (no user — OPDS output doesn't use
     # rating or read_status, so skip those queries).
     summaries = _batch_library_summary(works, user=None)
+    cover_types: dict[str, str] = {}
+    cover_where, cover_params = _in_clause("work_id", [w["id"] for w in works])
+    if cover_where:
+        for r in db.all(f"SELECT work_id,content_type FROM cover_cache WHERE status='cached' AND ({cover_where})",  # nosec B608
+                        tuple(cover_params)):
+            cover_types[r["work_id"]] = r["content_type"] or "image/jpeg"
 
     out = []
     for w, summary in zip(works, summaries):
@@ -4397,16 +4857,22 @@ def _opds_publications(
                         "type": _mime(ext),
                         "title": f"{a['kind']} {ext.lstrip('.').upper()}",
                     })
-        out.append({
+        pub = {
             "metadata": {
                 "title": w["title"],
                 "identifier": w["id"],
                 "author": [{"name": x["name"]} for x in summary["authors"]],
                 "language": w.get("primary_language"),
                 "published": w.get("first_publish_date"),
+                "description": w.get("description"),
+                "modified": opds.timestamp(w.get("updated_at")),
+                "subject": [t["name"] for t in summary["tags"]],
             },
             "links": links,
-        })
+        }
+        if w["id"] in cover_types:
+            pub["images"] = [{"href": str(request.base_url).rstrip("/") + f"/opds/covers/{w['id']}", "type": cover_types[w["id"]]}]
+        out.append(pub)
 
     next_offset = (offset + len(works)) if (offset + len(works)) < total else None
     return out, next_offset, total, works
@@ -4423,6 +4889,12 @@ app.include_router(_player_api.router)
 app.include_router(_discover_api.router)
 app.include_router(_podcast_api.router)
 app.include_router(_podcast_library_api.router)
+if settings.compat_abs:
+    from . import abs_compat_api as _abs_compat_api  # Audiobookshelf-compatible libraries and items (#212)
+    app.include_router(_abs_compat_api.router)
+# Matches only while the flag is on; off, /compat/abs/... falls through to the 404 below as if never mounted.
+app.include_router(compat_abs.router)
+app.include_router(compat_abs.manage_router)
 
 # Static UI mount comes last so /api and /opds routes win.
 STATIC_DIR = Path(__file__).parent / "static"
@@ -4538,7 +5010,7 @@ def management_shell(request: Request, path: str = ""):
 def spa(path: str):
     """The Player SPA at /, /app and /app/... (and as the fallback for any other path, so
     the installed PWA and old links keep resolving). Mistyped API URLs stay 404."""
-    if path.startswith("api/") or path.startswith("opds/") or path.startswith("auth/"):
+    if path.startswith(("api/", "opds/", "auth/", "compat/")):
         raise HTTPException(404)
     if path in ("", "app") and setup_svc.setup_required():
         return RedirectResponse("/setup", status_code=303)

@@ -10,7 +10,7 @@ from typing import Any
 
 from .. import db
 from ..config import settings
-from . import conversion, derived, packs, pairs, scanner
+from . import conversion, derived, metadata_plugins, packs, pairs, scanner
 from . import paths as path_guard
 
 log = logging.getLogger(__name__)
@@ -202,6 +202,7 @@ def _import_files(d: dict[str, Any], asset: dict[str, Any], root: dict[str, Any]
         localmeta.harvest(asset["work_id"])
     except Exception:
         log.warning("local metadata harvest failed after import", exc_info=True)
+    metadata_plugins.enrich_after_import(asset["work_id"])    # off unless sources.json sets enrich_on_import; never raises
     db.add_history("download.imported", f"Imported {len(imported)} file(s) for {work['Title']}", work_id=asset["work_id"], asset_id=asset["id"], data={"files": imported, "mode": mode})
     conversion.maybe_auto_enqueue(asset["id"])    # policy off by default; never raises
     return {"download_id": download_id, "files": imported, "mode": mode}

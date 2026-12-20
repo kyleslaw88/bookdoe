@@ -35,6 +35,7 @@ FINISHED_PERCENT = 0.999
 FINISHED_TAIL = 3.0
 _UNSET = object()
 WORKS_TTL = 15.0  # seconds a new bookdoe book can stay invisible to the bridge (README documents it)
+FAVORITES = "col-favorites"  # the one collection: this user's bookdoe favourites
 
 
 class Prober:
@@ -198,6 +199,7 @@ class Account:
         self.name, self.bd, self.store, self.prober, self.cfg = user.name, bd, store, prober, cfg
         self.user_id = f"user-{user.name.lower()}"
         self.separation = Separation(user.name, user.title_prefix) if user.separate_items else None
+        self.show_uncertain_series = user.show_uncertain_series
         self.unsent: dict[str, float] = {}  # session id -> last position bookdoe did not accept yet
 
     # ------------------------------------------------------------------ helpers
@@ -222,7 +224,26 @@ class Account:
             out += page["items"]
             off += 200
             if off >= page["total"] or not page["items"]:
-                return out
+                return await self.shown(out)
+
+    async def visible_series(self) -> set[str]:
+        """Ids of the series this user is shown: bookdoe's series list, which leaves out uncertain series (one
+        book whose only series evidence is uncertain or rejected) unless SHOW_UNCERTAIN_SERIES is on."""
+        flag = "true" if self.show_uncertain_series else "false"
+        ids: set[str] = set()
+        off = 0
+        while True:  # bookdoe drops series without an owned book from a page, so only `total` ends the loop
+            page = await self.bd.get(f"{P}/series?include_uncertain={flag}&limit=1000&offset={off}", ttl=60)
+            ids |= {s["id"] for s in page["items"]}
+            off += 1000
+            if off >= page["total"]:
+                return ids
+
+    async def shown(self, works: list[dict]) -> list[dict]:
+        """The works with every series this user is not shown taken off (see visible_series)."""
+        keep = await self.visible_series()
+        return [w if all(s["id"] in keep for s in w.get("series") or [])
+                else {**w, "series": [s for s in w["series"] if s["id"] in keep]} for w in works]
 
     @staticmethod
     def audiobook_asset(w: dict) -> dict | None:
@@ -236,7 +257,7 @@ class Account:
         return res
 
     async def work_detail(self, work: str) -> dict:
-        return await self.bd.get(f"{P}/library/{work}", ttl=60)
+        return (await self.shown([await self.bd.get(f"{P}/library/{work}", ttl=60)]))[0]
 
     def updated_of(self, w: dict, asset_id: str) -> float | None:
         learned = (self.store.assets.get(asset_id) or {}).get("at")
@@ -279,14 +300,14 @@ class Account:
     def book_minified(self, w: dict, a: dict) -> dict:
         return M.book_minified(w, a, self.updated_of(w, a["id"]), self._minified_duration(a))
 
-    async def book_expanded(self, w: dict, a: dict, url_for=None) -> dict:
+    async def book_expanded(self, w: dict, a: dict, url_for=None, probe: bool = True) -> dict:
         item_id = f"{w['id']}_{a['id']}"
         m = await self.manifest(item_id)
-        durs = await self.durations(m)
+        durs = await self.durations(m, probe)
         url_for = url_for or (lambda i: f"/bridge/media/{item_id}/{i}")
         tracks, afiles, total = M.track_list(m["files"], durs, m.get("format"), url_for)
         total = self._note_total(a["id"], durs) or total
-        return M.book_expanded(w, a, self.updated_of(w, a["id"]), tracks, afiles, total, M.chapters_of(m))
+        return M.book_expanded(w, a, self.updated_of(w, a["id"]), tracks, afiles, total, M.chapters_of(m, tracks))
 
     async def find_book(self, item_id: str) -> tuple[dict, dict]:
         work, asset = M.split_book(item_id)
@@ -376,19 +397,27 @@ class Account:
     def _series_obj(self, g: dict) -> dict:
         return {"id": g["id"], "name": g["name"], "description": None, "addedAt": M.START_MS, "updatedAt": M.START_MS}
 
+    def _series_books(self, g: dict) -> list[dict]:
+        """The series' books in reading order, each with its place in `media.metadata.series` (as ABS does)."""
+        out = []
+        for pos, w, a in g["books"]:
+            b = self.book_minified(w, a)
+            b["media"]["metadata"]["series"] = {"id": g["id"], "name": g["name"], "sequence": pos}
+            out.append(b)
+        return out
+
     async def library_series(self) -> list[dict]:
         out = []
         for g in (await self.series_groups()).values():
             out.append({"id": g["id"], "name": g["name"], "nameIgnorePrefix": g["name"],
-                        "books": [self.book_minified(w, a) for _, w, a in g["books"]],
-                        "addedAt": M.START_MS, "totalDuration": 0})
+                        "books": self._series_books(g), "addedAt": M.START_MS, "totalDuration": 0})
         return sorted(out, key=lambda s: s["name"].lower())
 
     async def series_detail(self, sid: str, progress: bool) -> dict:
         g = (await self.series_groups()).get(sid)
         if not g:
             raise NotFound(sid)
-        d = self._series_obj(g)
+        d = self._series_obj(g) | {"books": self._series_books(g)}
         if progress:
             ids = [f"{w['id']}_{a['id']}" for _, w, a in g["books"]]
             finished = [i for i, (_, w, _a) in zip(ids, g["books"], strict=True) if w.get("read_status") == "finished"]
@@ -409,16 +438,84 @@ class Account:
                 off += 200
                 if off >= page["total"] or not page["items"]:
                     break
-            pairs = [(w, ab) for w in books if (ab := self.audiobook_asset(w))]
+            pairs = [(w, ab) for w in await self.shown(books) if (ab := self.audiobook_asset(w))]
             d["libraryItems"] = [self.book_minified(w, ab) for w, ab in pairs]
             if series:
                 groups: dict[str, dict] = {}
                 for w, ab in pairs:
                     for s in w.get("series") or []:
                         g = groups.setdefault(s["id"], {"id": s["id"], "name": s["name"], "items": []})
-                        g["items"].append(self.book_minified(w, ab))
+                        g["items"].append((s.get("position"), self.book_minified(w, ab)))
+                for g in groups.values():
+                    g["items"] = [b for _, b in sorted(g["items"], key=lambda x: _seq(x[0]))]
                 d["series"] = list(groups.values())
         return d
+
+    # ------------------------------------------------------------------ collections, search
+    async def favorite_ids(self) -> list[str]:
+        out, off = [], 0
+        while True:
+            page = await self.bd.get(f"{P}/favorites?limit=500&offset={off}", ttl=30)
+            out += [w["id"] for w in page["items"]]
+            off += 500
+            if off >= page["total"] or not page["items"]:
+                return out
+
+    async def collections(self, lib: str) -> list[dict]:
+        """One collection per user: their bookdoe favourites that have an audiobook (newest favourite first)."""
+        if lib != M.LIB_BOOKS:
+            return []
+        c = await self._guard("favorites collection", self.collection(FAVORITES))
+        return [c] if c and c["books"] else []
+
+    async def collection(self, cid: str) -> dict:
+        if cid != FAVORITES:
+            raise NotFound(cid)
+        by_work = {w["id"]: (w, a) for w, a in await self.book_items()}
+        pairs = [by_work[i] for i in await self.favorite_ids() if i in by_work]
+        books = [b for w, a in pairs if (b := await self._guard(f"book {w['id']}", self.book_expanded(w, a, probe=False)))]
+        return {"id": FAVORITES, "libraryId": M.LIB_BOOKS, "userId": self.user_id, "name": "Favorites",
+                "description": "Your favourites in bookdoe", "cover": None, "coverFullPath": None, "books": books,
+                "lastUpdate": M.START_MS, "createdAt": M.START_MS}
+
+    async def search(self, lib: str, q: str, limit: int) -> dict:
+        """ABS library search: books whose title, author, narrator or series contains `q` (case-insensitive),
+        plus the matching authors, narrators and series. Every list holds at most `limit` entries."""
+        needle = q.strip().casefold()
+        if lib == M.LIB_PODS:
+            shows = (await self.bd.get(f"{P}/podcasts", ttl=60))["shows"]
+            hits = [s for s in shows if needle in s["title"].casefold()][:limit]
+            pods = [{"libraryItem": p, "matchKey": "title", "matchText": s["title"]}
+                    for s in hits if (p := await self._guard(f"podcast {s.get('id')}", self._podcast_minified(s)))]
+            return {"podcast": pods, "tags": [], "genres": []}
+        if lib != M.LIB_BOOKS:
+            raise NotFound(lib)
+        items = await self.book_items()
+        found: list[tuple[dict, dict, str, str]] = []
+        authors: dict[str, dict] = {}
+        narrators: dict[str, dict] = {}
+        for w, a in items:
+            fields = [("title", w["title"])] + [("authors", x["name"]) for x in w.get("authors") or []] \
+                + [("narrators", x["name"]) for x in w.get("narrators") or []] \
+                + [("series", x["name"]) for x in w.get("series") or []]
+            hit = next(((k, v) for k, v in fields if needle in v.casefold()), None)
+            if hit:
+                found.append((w, a, *hit))
+            for x in w.get("authors") or []:
+                if needle in x["name"].casefold():
+                    authors.setdefault(x["id"], {**x, "n": 0})["n"] += 1
+            for x in w.get("narrators") or []:
+                if needle in x["name"].casefold():
+                    narrators.setdefault(x["name"], {"name": x["name"], "numBooks": 0})["numBooks"] += 1
+        books = []
+        for w, a, key, text in found[:limit]:
+            if b := await self._guard(f"book {w['id']}", self.book_expanded(w, a, probe=False)):
+                books.append({"libraryItem": b, "matchKey": key, "matchText": text})
+        groups = [g for g in (await self.series_groups()).values() if needle in g["name"].casefold()]
+        series = [{"series": self._series_obj(g), "books": self._series_books(g)}
+                  for g in sorted(groups, key=lambda g: g["name"].casefold())[:limit]]
+        return {"book": books, "authors": [M.author_obj(x, x["n"]) for x in list(authors.values())[:limit]],
+                "narrators": list(narrators.values())[:limit], "series": series, "tags": [], "genres": []}
 
     # ------------------------------------------------------------------ progress
     async def book_progress(self, item_id: str, with_probe: bool = False, row: dict | None | object = _UNSET,
@@ -501,8 +598,12 @@ class Account:
         pods = await asyncio.gather(*(bounded(f"podcast progress {s.get('id')}", show_progress(s)) for s in shows))
         return [p for p in books if p] + [p for ps in pods for p in ps or []]
 
-    async def write_book_position(self, item_id: str, cur: float, finished: bool = False) -> bool:
-        """Save a position in the whole book as (file, seconds into it). Finished is saved as 100 %."""
+    async def write_book_position(self, item_id: str, cur: float, finished: bool = False, at: float | None = None) -> bool:
+        """Save a position in the whole book as (file, seconds into it). Finished is saved as 100 %.
+
+        `at` is when the client made the update (its own clock; now when it sent none). bookdoe's conflict
+        rule judges by it: the latest update wins and a finish is never cleared by an older one. False when
+        nothing was saved (unmappable, or bookdoe kept a newer state)."""
         work, asset = M.split_book(item_id)
         m = await self.manifest(item_id)
         files = m["files"]
@@ -523,25 +624,65 @@ class Account:
             pos = durs[idx]
         body = {"asset_id": asset, "file_id": files[idx]["id"], "position": round(pos, 3), "duration": durs[idx],
                 "percent": 1.0 if finished else (round(min(1.0, cur / total), 4) if total else None),
-                "device_id": "ma-bridge", "client_updated_at": time.time()}
-        await self.bd.send("PUT", f"{P}/progress/{asset}", body)
+                "device_id": "ma-bridge", "client_updated_at": time.time() if at is None else at}
+        res = await self.bd.send("PUT", f"{P}/progress/{asset}", body)
+        if res.get("applied") is False:
+            log.info("progress for %s not applied: bookdoe holds a newer%s state", item_id, " finished" if res.get("finished") else "")
+            return False
         return True
 
-    async def write_episode_position(self, ep: str, cur: float) -> None:
+    async def write_episode_position(self, ep: str, cur: float, at: float | None = None) -> None:
         await self.bd.send("POST", f"{P}/podcasts/episodes/{ep}/progress",
-                           {"position_seconds": cur, "client_updated_at": time.time()})
+                           {"position_seconds": cur, "client_updated_at": time.time() if at is None else at})
 
-    async def patch_progress(self, item: str, ep: str | None, b: dict) -> None:
+    async def patch_progress(self, item: str, ep: str | None, b: dict) -> bool:
+        at = client_time(b.get("lastUpdate"))
         if ep:
             self.store.note_show(item[4:] if item.startswith("pod_") else item, time.time())
             if b.get("isFinished") is True:
                 await self.bd.send("POST", f"{P}/podcasts/episodes/{ep}/played", {})
             elif "currentTime" in b:
-                await self.write_episode_position(ep, float(b["currentTime"]))
-        elif b.get("isFinished") is True:
-            await self.write_book_position(item, 0, finished=True)
-        elif "currentTime" in b:
-            await self.write_book_position(item, float(b["currentTime"]))
+                await self.write_episode_position(ep, float(b["currentTime"]), at)
+            return True
+        if b.get("isFinished") is True:
+            return await self.write_book_position(item, 0, finished=True, at=at)
+        if "currentTime" in b:
+            return await self.write_book_position(item, float(b["currentTime"]), at=at)
+        return False
+
+    async def batch_progress(self, updates: list[tuple[str, dict]]) -> None:
+        """`PATCH /api/me/progress/batch/update`: queued updates applied oldest first (by `lastUpdate`, else as
+        sent). Like Audiobookshelf, one that fails is logged and skipped, the rest still apply."""
+        for item, b in sorted(updates, key=lambda u: client_time(u[1].get("lastUpdate")) or 0.0):
+            await self._guard(f"batch progress {item}", self.patch_progress(item, b.get("episodeId") or None, b))
+
+    async def sync_local(self, sessions: list[tuple[str, dict]]) -> list[dict]:
+        """`POST /api/session/local(-all)`: sessions a client played offline, each carrying its final position and
+        `updatedAt`. Applied oldest first; each answers `{id, success, progressSynced}` (Audiobookshelf's shape):
+        `progressSynced` is false when bookdoe already holds a newer state (latest wins). Answers in the order sent."""
+        out: list[dict] = [{}] * len(sessions)
+        for n in sorted(range(len(sessions)), key=lambda k: client_time(sessions[k][1].get("updatedAt")) or 0.0):
+            item, s = sessions[n]
+            res = {"id": s.get("id"), "success": True, "progressSynced": False}
+            ep, at = s.get("episodeId") or None, client_time(s.get("updatedAt"))
+            try:
+                cur, dur = float(s.get("currentTime") or 0), float(s.get("duration") or 0)
+                if ep:
+                    self.store.note_show(item[4:], time.time())
+                    await self.write_episode_position(ep, cur, at)
+                    res["progressSynced"] = True
+                else:
+                    res["progressSynced"] = await self.write_book_position(
+                        item, cur, finished=bool(dur) and cur >= dur - FINISHED_TAIL, at=at)
+            except asyncio.CancelledError:
+                raise
+            except NotFound:
+                res.update(success=False, error="Media item not found")
+            except Exception as exc:  # noqa: BLE001 - one session's failure is its own answer, not the batch's
+                log.warning("local session %s not synced: %s: %s", s.get("id"), type(exc).__name__, exc)
+                res.update(success=False, error=str(exc) or type(exc).__name__)
+            out[n] = res
+        return out
 
     async def delete_progress(self, pid: str) -> None:
         if pid.startswith("ep_"):
@@ -622,7 +763,7 @@ class Account:
     # ------------------------------------------------------------------ playback sessions
     async def open_session(self, item: str, ep: str | None, body: dict) -> dict:
         key = secrets.token_urlsafe(24)
-        sid = "brs_" + secrets.token_hex(8)
+        sid = "brs_" + secrets.token_hex(16)  # 128 bits: /public/session/<sid>/track/<n> takes it as the credential
         s = await self._session_parts(item, ep, key)
         p = await (self.episode_progress(item[4:], ep) if ep else self.book_progress(item, with_probe=True))
         start = float((p or {}).get("currentTime") or 0)
@@ -638,7 +779,7 @@ class Account:
         self.store.put_session(sid, {"user": self.name, "item": item, "ep": ep, "key": key, "created": now,
                                      "updated": now, "start": start, "duration": s["duration"],
                                      "device": device, "player": body.get("mediaPlayer") or "unknown"})
-        log.info("session %s opened by %s for %s", sid, self.name, item)
+        log.info("session %s... opened by %s for %s", sid[:8], self.name, item)
         return self._session_obj(sid, self.store.sessions[sid], s)
 
     async def _session_parts(self, item: str, ep: str | None, key: str) -> dict:
@@ -656,7 +797,7 @@ class Account:
         tracks, _, total = M.track_list(m["files"], durs, m.get("format"), lambda i: f"/bridge/stream/{key}/{i}")
         total = self._note_total(a["id"], durs) or total
         return {"tracks": tracks, "duration": total, "title": w["title"], "mtype": "book",
-                "author": ", ".join(x["name"] for x in w.get("authors") or []), "chapters": M.chapters_of(m)}
+                "author": ", ".join(x["name"] for x in w.get("authors") or []), "chapters": M.chapters_of(m, tracks)}
 
     def _session_obj(self, sid: str, rec: dict, s: dict) -> dict:
         return M.session_obj(sid, self.user_id, rec["item"], rec["ep"], s["mtype"], s["duration"], s["title"], s["author"],
@@ -705,6 +846,33 @@ class Account:
         if not 0 <= n < len(files):
             raise NotFound("track")
         return files[n]["url"]
+
+    async def file_by_ino(self, item_id: str, ino: str) -> tuple[str, str]:
+        """(bookdoe path, file name) of one audio file of an item on this user's shelf, by the `ino` the item lists
+        (`audioFiles[].ino` is the bookdoe file id; a podcast episode's is the episode id). Only an exact match
+        against the manifest bookdoe gives this account is served, so no path is ever built from the request."""
+        if item_id.startswith("pod_"):
+            show = await self.bd.get(f"{P}/podcasts/shows/{item_id[4:]}", ttl=5)
+            if not any(e["id"] == ino for e in self.episodes_of(show)):
+                raise NotFound("file")
+            return f"{P}/podcasts/episodes/{ino}/audio", f"{ino}.mp3"
+        m = await self.manifest(item_id)
+        f = next((x for x in m["files"] if x["id"] == ino), None)
+        if not f:
+            raise NotFound("file")
+        return f["url"], f"{ino}.{m.get('format') or 'mp3'}"
+
+
+def client_time(value) -> float | None:
+    """An Audiobookshelf client timestamp (`lastUpdate`, `updatedAt`: epoch milliseconds) in seconds; None when absent
+    or not a number. A value small enough to be seconds already is taken as seconds."""
+    try:
+        t = float(value)
+    except (TypeError, ValueError):
+        return None
+    if t != t or t <= 0 or t == float("inf"):
+        return None
+    return t / 1000.0 if t > 1e11 else t
 
 
 def _filter_value(raw: str) -> str:

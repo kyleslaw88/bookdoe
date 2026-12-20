@@ -34,7 +34,7 @@ def world(monkeypatch, tmp_path):
         r = admin.post("/api/v1/auth/setup", json={"username": "ada", "password": "a-very-long-ada-password"})
         ah = {"X-CSRF-Token": r.json()["csrf"]}
         for name, kind in (("jane", "adult"), ("owen", "kid")):
-            assert admin.post("/api/v1/users", json={"username": name, "password": f"a-very-long-{name}-password", "account_type": kind}, headers=ah).status_code == 200
+            assert admin.post("/api/v1/users", json={"username": name, "password": f"a-very-long-{name}-password", "account_type": kind}, headers=ah).status_code == 201
         w = {}
         for title in ("Backyard Starship", "Picture Book", "Plain Novel"):
             wid = migration._find_or_create_stub({"title": title, "author": "Author", "identifiers": {}})

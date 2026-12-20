@@ -64,7 +64,7 @@ def _guarded_routes():
         routes += mod.router.routes
     seen = set()
     for r in routes:
-        if not isinstance(r, APIRoute) or not (r.path.startswith("/api/") or r.path.startswith("/opds/")):
+        if not isinstance(r, APIRoute) or not (r.path.startswith("/api/") or r.path == "/opds" or r.path.startswith("/opds/")):
             continue
         for method in sorted(r.methods - {"HEAD", "OPTIONS"}):
             if (method, r.path) not in PUBLIC and (method, r.path) not in seen:

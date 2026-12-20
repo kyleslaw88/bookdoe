@@ -227,7 +227,7 @@ def test_non_admin_put_matching_returns_403(monkeypatch):
             json={"username": "reader", "password": "a-very-long-password", "access_scope": "full"},
             headers={"X-CSRF-Token": admin_csrf},
         )
-        assert r.status_code == 200, r.text
+        assert r.status_code == 201, r.text
 
     # Log in as non-admin
     with TestClient(app) as non_admin:

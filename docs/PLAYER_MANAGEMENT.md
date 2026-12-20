@@ -428,9 +428,9 @@ Otherwise the tab bar is not drawn and Discover is plain search.
 An administrator sets up the mail relay once (Management -> Settings -> Devices). After
 that every account (kids included) can set its own Kindle address in Player Settings,
 which also shows the sender address the Kindle has to approve. A visible book with an
-EPUB (or another Kindle-accepted file) gets a "Send to Kindle" button on its page;
+EPUB or PDF gets a "Send to Kindle" button on its page (EPUB first, PDF otherwise);
 without an address it reads "Add Kindle email" and opens Settings. Sends are limited
-to 10 per 10 minutes per account, audited (`device.sent`, `account.kindle_email`),
+to 10 per hour per account, audited (`kindle.send`, `account.kindle_email`),
 refused to device tokens, and bounded by the kid visibility rules. A relay failure
 answers 424 with a plain reason shown in the Player (could not reach host:port,
 STARTTLS unsupported, login rejected, recipient or sender rejected with the server's

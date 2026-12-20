@@ -73,24 +73,34 @@ def book_meta(w: dict, minified: bool) -> dict:
     return m
 
 
+MIME = {"m4b": "audio/mp4", "m4a": "audio/mp4", "mp4": "audio/mp4", "mp3": "audio/mpeg", "aac": "audio/aac",
+        "flac": "audio/flac", "ogg": "audio/ogg", "opus": "audio/ogg", "wav": "audio/wav"}
+
+
+def mime_of(fmt: str | None) -> str:
+    return MIME.get((fmt or "mp3").lower(), "application/octet-stream")
+
+
 def track_list(files: list[dict], durations: list[float | None], fmt: str | None,
                url_for: Callable[[int], str]) -> tuple[list[dict], list[dict], float]:
     """(tracks, audioFiles, total). With any unknown duration in a multi-file book the offsets after it
     are wrong, so callers treat such a book as unmappable (see Account.mappable)."""
-    ext = "." + (fmt or "mp3")
+    ext, mime = "." + (fmt or "mp3"), mime_of(fmt)
     tracks, afiles, off = [], [], 0.0
     for i, (f, d) in enumerate(zip(files, durations, strict=True)):
         name = f"{f['id']}{ext}"
         tracks.append({"index": i + 1, "startOffset": off, "duration": d, "title": f.get("title") or name,
-                       "contentUrl": url_for(i), "metadata": fmeta(name, ext), "mimeType": None})
+                       "contentUrl": url_for(i), "metadata": fmeta(name, ext), "mimeType": mime})
         afiles.append({"index": i + 1, "ino": f["id"], "metadata": fmeta(name, ext), "addedAt": START_MS,
                        "updatedAt": START_MS, "manuallyVerified": False, "exclude": False, "format": ext[1:],
-                       "duration": d, "codec": ext[1:], "timeBase": "1/44100"})
+                       "duration": d, "codec": ext[1:], "timeBase": "1/44100", "mimeType": mime})
         off += d or 0.0
     return tracks, afiles, off
 
 
-def chapters_of(m: dict) -> list[dict]:
+def chapters_of(m: dict, tracks: list[dict] | None = None) -> list[dict]:
+    """bookdoe's chapters (the file's tags, else the ones stored at scan time). A multi-file book without them
+    gets one chapter per track, as Audiobookshelf does, once every track's duration is known."""
     out = []
     for i, c in enumerate(m.get("chapters") or []):
         try:
@@ -99,6 +109,9 @@ def chapters_of(m: dict) -> list[dict]:
                         "title": c.get("title") or f"Chapter {i + 1}"})
         except (KeyError, TypeError, ValueError):
             continue
+    if not out and tracks and len(tracks) > 1 and all(t["duration"] is not None for t in tracks):
+        out = [{"id": i, "start": t["startOffset"], "end": t["startOffset"] + t["duration"], "title": t["title"]}
+               for i, t in enumerate(tracks)]
     return out
 
 
@@ -139,7 +152,7 @@ def episode_expanded(show: dict, e: dict, season: dict | None, content_url: str)
             "pubDate": e.get("release_date") or "", "publishedAt": pub, "addedAt": pub or START_MS,
             "updatedAt": pub or START_MS, "duration": float(dur or 0.0), "size": 0,
             "audioTrack": {"index": 1, "startOffset": 0.0, "duration": dur, "title": e["title"],
-                           "contentUrl": content_url, "metadata": fmeta(name, ".mp3"), "mimeType": None}}
+                           "contentUrl": content_url, "metadata": fmeta(name, ".mp3"), "mimeType": "audio/mpeg"}}
 
 
 def podcast_media_base(show: dict) -> dict:

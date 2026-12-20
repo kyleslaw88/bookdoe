@@ -4,7 +4,7 @@ import re
 from typing import Any
 
 from .. import db
-from . import metadata, search_providers
+from . import metadata, notifications, search_providers
 from .search_normalize import split_title_subtitle
 from .seriesnorm import split_position
 
@@ -286,6 +286,9 @@ def promote_candidate(candidate_id: str, *, monitored: bool = True, work_id: str
             "library.linked", f"Linked search candidate {c['title']!r} into existing work",
             work_id=work_id, data={"candidate_id": candidate_id, "providers": db.json_load(c["providers_json"], [])},
         )
+    providers = ", ".join(str(p) for p in db.json_load(c["providers_json"], []))
+    notifications.match_found(work_id, source="Search candidate added" if creating_new_work else "Search candidate linked",
+                              detail=f"Providers: {providers}" if providers else "")
     return work_id
 
 
